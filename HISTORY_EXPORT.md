@@ -1,0 +1,3 @@
+# Public development history export
+
+This branch preserves the chronological development checkpoints and original commit messages and timestamps of OI Status. It is a source-only export: private planning/interview/course files, personal records, private data and non-public test fixtures are not included. Checkpoints with no selected source change are intentionally retained as empty commits. The public source export is licensed GPL-3.0-only; the LICENSE and this notice were attached during export, not at the original historical dates. The original SHA is recorded in each commit message. Exported commit IDs differ because the trees and public email were changed. The runnable submission is the `main` branch.
