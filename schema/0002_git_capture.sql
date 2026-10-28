@@ -8,7 +8,7 @@ BEGIN TRANSACTION;
 CREATE TABLE git_capture (
     id TEXT PRIMARY KEY,
     device_id TEXT NOT NULL REFERENCES device(id),
-    trigger_kind TEXT NOT NULL CHECK (trigger_kind IN ('initial', 'startup', 'while_running', 'manual')),
+    trigger_kind TEXT NOT NULL CHECK (trigger_kind IN ('initial', 'startup', 'manual')),
     previous_commit_oid TEXT,
     commit_oid TEXT UNIQUE,
     state TEXT NOT NULL CHECK (state IN ('pending', 'committed', 'failed')),
