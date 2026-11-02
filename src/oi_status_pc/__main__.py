@@ -1,6 +1,8 @@
 import sys
 import json
-from PySide6.QtWidgets import QLabel
+from PySide6.QtWidgets import QLabel, QTabWidget, QTextBrowser
+from html import escape
+from base64 import b64encode
 from PySide6.QtWidgets import QDialog, QTreeWidget, QTreeWidgetItem, QSplitter
 from .project_suggestions import suggest, candidates, accept, suggest_links, accept_links
 from pathlib import Path
@@ -52,7 +54,22 @@ class Window(QMainWindow):
         layout.addWidget(self.space_info)
         self.intent=QLineEdit();self.intent.setPlaceholderText('활용 목적: 예) 토익 공부 경험으로 유튜브 영상 만들기');layout.addWidget(self.intent)
         self.items=QListWidget();self.items.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection);self.items.itemSelectionChanged.connect(self.detail);layout.addWidget(self.items)
-        self.preview=QTextEdit();self.preview.setReadOnly(True);layout.addWidget(self.preview)
+        self.tabs=QTabWidget()
+        layout.addWidget(self.tabs)
+        self.preview=QTextEdit();self.preview.setReadOnly(True)
+        self.tabs.addTab(self.preview,'기록 설명')
+        panel=QWidget()
+        evidence_layout=QVBoxLayout(panel)
+        self.versions=QComboBox()
+        self.evidence=QTextBrowser()
+        evidence_layout.addWidget(self.versions)
+        evidence_layout.addWidget(self.evidence)
+        self.tabs.addTab(panel,'이 파일의 변화')
+        self.versions.currentIndexChanged.connect(self.display_version)
+        self.tabs.currentChanged.connect(self.display_version)
+        self.question_label=QLabel()
+        self.question_label.setWordWrap(True)
+        layout.addWidget(self.question_label)
         self.answer_row=QWidget()
         answer_layout=QHBoxLayout(self.answer_row)
         self.answer_input=QLineEdit()
@@ -310,6 +327,9 @@ class Window(QMainWindow):
         ids=self.selected()
         self.answer_input.clear()
         self.answer_row.hide()
+        self.question_label.clear()
+        self.versions.clear()
+        self.evidence.clear()
         if not ids:
             self.preview.clear();return
         rid=ids[0]
@@ -317,10 +337,64 @@ class Window(QMainWindow):
         s=self.lib.source(rid)
         links=self.lib.db.execute('SELECT p.name,l.reason,l.state FROM para_link l JOIN para_space p ON p.id=l.para_space_id WHERE l.record_id=?',(rid,)).fetchall()
         questions=self.lib.db.execute('SELECT question,state FROM context_question WHERE record_id=?',(rid,)).fetchall()
+        self.versions.blockSignals(True)
+        for version in self.lib.db.execute("""
+            SELECT r.id,r.title,c.started_at FROM record r
+            JOIN record_evidence v ON v.record_id=r.id
+            JOIN activity_event e ON e.id=v.activity_event_id
+            JOIN git_capture_event g ON g.activity_event_id=e.id
+            JOIN git_capture c ON c.id=g.git_capture_id
+            WHERE g.repo_path=? ORDER BY c.started_at
+        """,(s['repo_path'],)):
+            self.versions.addItem(f"{self.versions.count()+1}차 · {Path(s['path']).name} · {version['title']}",version['id'])
+        self.versions.setCurrentIndex(self.versions.findData(rid))
+        self.versions.blockSignals(False)
+        question=next((q['question'] for q in questions if q['state']=='open'),'')
+        self.question_label.setText(question if len(ids)==1 else '')
+        if question and self.tabs.currentIndex()!=1:
+            self.tabs.setCurrentIndex(1)
+        else:
+            self.display_version()
         self.answer_row.setVisible(len(ids)==1 and any(q['state']=='open' for q in questions))
         error=self.lib.db.execute('SELECT state,error FROM pc_pending WHERE record_id=?',(rid,)).fetchone()
         version_label='파일 기준 버전 · 처음 관찰' if s['file_baseline'] else '수정 버전'
         self.preview.setPlainText(version_label+'\n'+r['body']+'\n\n'+('사용자 확정' if r['state']=='confirmed' else 'AI 초안 · 확인 필요')+'\n원래 위치: '+s['path']+'\n근거 커밋: '+s.get('commit','대기')+'\n'+ '\n'.join(' / '.join(x) for x in links)+'\n'+ '\n'.join(' / '.join(x) for x in questions)+'\n처리 상태: '+str(tuple(error)))
+    def display_version(self,*args):
+        rid=self.versions.currentData()
+        if not rid or self.tabs.currentIndex()!=1:
+            return
+        from .mcp_server import CapturedLibrary
+        reader=CapturedLibrary(self.lib.home)
+        try:
+            source=reader.source(rid)
+            suffix=Path(source['path']).suffix.lower()
+            if suffix in {'.png','.jpg','.jpeg','.pdf'}:
+                frames=[]
+                index=self.versions.currentIndex()
+                for i in range(max(0,index-1),index+1):
+                    key=self.versions.itemData(i)
+                    data=reader.pdf_page(key,1) if suffix=='.pdf' else reader.image(key)
+                    label='이전 버전' if i<index else '선택한 버전'
+                    frames.append(f'<td>{label} · {i+1}차<br><img width="320" src="data:image/png;base64,{b64encode(data).decode()}"></td>')
+                caption='PDF 첫 페이지' if suffix=='.pdf' else '저장된 이미지'
+                self.evidence.setHtml(caption+'<table><tr>'+''.join(frames)+'</tr></table>')
+            else:
+                change=reader.change(rid)
+                diff=change['diff']
+                if 'Binary files ' in diff:
+                    self.evidence.setPlainText('파일 변경이 감지됐습니다. 이 형식의 내용 미리보기는 아직 지원하지 않습니다.')
+                else:
+                    rendered=[]
+                    in_hunk=False
+                    for line in diff.splitlines():
+                        if line.startswith('@@'):
+                            in_hunk=True
+                        if in_hunk:
+                            color = '#167345' if line.startswith('+') else '#a93932' if line.startswith('-') else 'inherit'
+                            rendered.append(f'<span style="color:{color}">{escape(line)}</span>')
+                    self.evidence.setHtml('변경 줄 (+ 추가 / − 삭제)<pre>'+'\n'.join(rendered)+'</pre>'+('긴 변경 내역의 일부를 표시합니다.' if change['truncated'] else ''))
+        except Exception as exc:
+            self.evidence.setPlainText('저장된 버전을 표시할 수 없습니다. '+str(exc))
     def project(self):
         kind,ok=QInputDialog.getItem(self,'PARA 공간','공간',['Project','Area','Recource','Archive'],0,False)
         if not ok:return
