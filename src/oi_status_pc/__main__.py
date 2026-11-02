@@ -163,7 +163,9 @@ class Window(QMainWindow):
 
 def main():
     app=QApplication(sys.argv)
-    home=QFileDialog.getExistingDirectory(None,'OI Status 개인 데이터 저장 폴더 선택')
+    home=(sys.argv[sys.argv.index('--home')+1] if '--home' in sys.argv and
+          sys.argv.index('--home')+1 < len(sys.argv) else
+          QFileDialog.getExistingDirectory(None,'OI Status 개인 데이터 저장 폴더 선택'))
     if not home:return
     window=Window(home);window.show();sys.exit(app.exec())
 
