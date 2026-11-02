@@ -1,5 +1,8 @@
 import sys
 import json
+import subprocess
+import ctypes
+from ctypes import wintypes
 from PySide6.QtWidgets import QLabel, QTabWidget, QTextBrowser
 from html import escape
 from base64 import b64encode
@@ -29,7 +32,7 @@ class Task(QThread):
                 lib.db.close()
 
 class Window(QMainWindow):
-    def __init__(self,home):
+    def __init__(self,home,login_capture=False):
         super().__init__()
         self.lib=Library(home)
         self.worker=None
@@ -41,6 +44,9 @@ class Window(QMainWindow):
         row=QHBoxLayout(); layout.addLayout(row)
         for title,action in [('수집 폴더 동의',self.add_source),('지금 기록',lambda:self.capture('manual')),('시작 시 정리',self.startup),('대기 기록 재처리',self.draft),('자동 처리 설정',self.toggle_auto),('PARA 공간 만들기',self.project)]:
             button=QPushButton(title);button.clicked.connect(action);row.addWidget(button);self.buttons.append(button)
+        login=QPushButton('Windows 로그인 수집 설정')
+        login.clicked.connect(self.toggle_login)
+        layout.addWidget(login)
         history=QPushButton('파일 변화 이력')
         history.clicked.connect(self.show_history)
         layout.addWidget(history)
@@ -86,7 +92,47 @@ class Window(QMainWindow):
             button=QPushButton(title);button.clicked.connect(action);row.addWidget(button);self.buttons.append(button)
         self.refresh_spaces()
         self.statusBar().showMessage('시험 폴더부터 사용하세요. 수집은 폴더 동의 후 실행됩니다.')
-        QTimer.singleShot(0,self.resume_pending)
+        self.hotkey=False
+        if sys.platform=='win32':
+            self.hotkey=bool(ctypes.windll.user32.RegisterHotKey(wintypes.HWND(int(self.winId())), 1734, 0x4000|2|4, ord('R')))
+            self.statusBar().showMessage('지금 기록 단축키: Ctrl+Shift+R' if self.hotkey else '단축키 사용 중 · 지금 기록 버튼을 이용하세요')
+        QTimer.singleShot(0,self.startup if login_capture else self.resume_pending)
+
+    def nativeEvent(self,event_type,message):
+        if sys.platform=='win32':
+            msg=wintypes.MSG.from_address(int(message))
+            if msg.message==0x0312 and msg.wParam==1734:
+                if not (self.worker and self.worker.isRunning()):
+                    self.run_task(lambda lib: self.snapshot_only(lib))
+                return True,0
+        return super().nativeEvent(event_type,message)
+
+    @staticmethod
+    def snapshot_only(lib):
+        result,errors=lib.capture('manual')
+        return result+(f' · 접근 오류 {len(errors)}개' if errors else '')
+
+    def toggle_login(self):
+        import winreg
+        name='OI Status'
+        try:
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER,r'Software\Microsoft\Windows\CurrentVersion\Run') as key:
+                try:
+                    winreg.QueryValueEx(key,name)
+                    enabled=True
+                except FileNotFoundError:
+                    enabled=False
+                prompt='로그인 시 자동 수집을 끌까요?' if enabled else 'Windows 로그인 시 이 보관함을 열고 동의한 폴더의 변화를 수집할까요?'
+                if QMessageBox.question(self,name,prompt)!=QMessageBox.StandardButton.Yes:return
+                if enabled:
+                    winreg.DeleteValue(key,name)
+                else:
+                    exe=Path(sys.executable).with_name('pythonw.exe')
+                    command=subprocess.list2cmdline([str(exe),str(Path(__file__).resolve().parents[1]/'oi_status_login.pyw'),'--home',str(self.lib.home),'--login-capture'])
+                    winreg.SetValueEx(key,name,0,winreg.REG_SZ,command)
+            self.statusBar().showMessage('로그인 수집 꺼짐' if enabled else '로그인 수집 켜짐')
+        except OSError as exc:
+            QMessageBox.warning(self,name,str(exc))
 
     def selected(self):
         return [item.data(256) for item in self.items.selectedItems()]
@@ -469,6 +515,6 @@ def main():
           sys.argv.index('--home')+1 < len(sys.argv) else
           QFileDialog.getExistingDirectory(None,'OI Status 개인 데이터 저장 폴더 선택'))
     if not home:return
-    window=Window(home);window.show();sys.exit(app.exec())
+    window=Window(home,login_capture='--login-capture' in sys.argv);window.show();sys.exit(app.exec())
 
 if __name__=='__main__':main()
