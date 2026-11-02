@@ -1,9 +1,9 @@
 import sys
 from pathlib import Path
-from PySide6.QtCore import QThread, Signal, QUrl
+from PySide6.QtCore import QThread, Signal, QUrl, QTimer
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QPushButton,QLineEdit,QListWidget,QListWidgetItem,QTextEdit,QFileDialog,QMessageBox,QInputDialog,QComboBox,QAbstractItemView)
-from .codex_drafts import generate
+from .codex_drafts import process_pending
 from .core import Library
 
 class Task(QThread):
@@ -33,7 +33,7 @@ class Window(QMainWindow):
         layout=QVBoxLayout(widget)
         self.buttons=[]
         row=QHBoxLayout(); layout.addLayout(row)
-        for title,action in [('수집 폴더 동의',self.add_source),('지금 기록',lambda:self.run_task(lambda lib:lib.capture('manual'))),('시작 시 정리',self.startup),('선택 기록 Codex 초안',self.draft),('PARA 공간 만들기',self.project)]:
+        for title,action in [('수집 폴더 동의',self.add_source),('지금 기록',lambda:self.capture('manual')),('시작 시 정리',self.startup),('대기 기록 재처리',self.draft),('자동 처리 설정',self.toggle_auto),('PARA 공간 만들기',self.project)]:
             button=QPushButton(title);button.clicked.connect(action);row.addWidget(button);self.buttons.append(button)
         self.purpose=QComboBox();self.purpose.addItems(['과거 기록 찾기','중단한 일 이어 하기','새 결과물에 활용하기']);layout.addWidget(self.purpose)
         self.query=QLineEdit();self.query.setPlaceholderText('찾을 주제 또는 Project 이름');self.query.textChanged.connect(self.refresh);layout.addWidget(self.query)
@@ -45,6 +45,7 @@ class Window(QMainWindow):
             button=QPushButton(title);button.clicked.connect(action);row.addWidget(button);self.buttons.append(button)
         self.refresh()
         self.statusBar().showMessage('시험 폴더부터 사용하세요. 수집은 폴더 동의 후 실행됩니다.')
+        QTimer.singleShot(0,self.resume_pending)
 
     def selected(self):
         return [item.data(256) for item in self.items.selectedItems()]
@@ -60,11 +61,47 @@ class Window(QMainWindow):
         self.statusBar().showMessage(message)
         self.refresh()
     def startup(self):
-        self.run_task(lambda lib:lib.capture('startup'))
+        self.capture('startup')
+    def auto_consent(self):
+        row=self.lib.db.execute("SELECT value FROM pc_setting WHERE key='codex_auto_consent'").fetchone()
+        if row:
+            return row[0]=='yes'
+        enabled=QMessageBox.question(
+            self,'Codex 자동 초안 처리',
+            '동의한 폴더에서 캡처한 기록의 파일 내용과 이미지를 Codex로 전달하여 자동으로 초안과 PARA 연결을 제안합니다.\n'
+            '불확실한 맥락은 질문으로 남깁니다. 자동 처리를 켤까요?'
+        )==QMessageBox.StandardButton.Yes
+        self.lib.db.execute("INSERT INTO pc_setting(key,value) VALUES ('codex_auto_consent',?)",('yes' if enabled else 'no',))
+        self.lib.db.commit()
+        return enabled
+    def toggle_auto(self):
+        row=self.lib.db.execute("SELECT value FROM pc_setting WHERE key='codex_auto_consent'").fetchone()
+        if row and row[0]=='yes':
+            if QMessageBox.question(self,'자동 처리 끄기','앞으로 새 기록을 Codex로 자동 처리하지 않을까요?')!=QMessageBox.StandardButton.Yes:return
+            enabled=False
+        else:
+            if QMessageBox.question(self,'자동 처리 켜기','동의한 폴더에서 캡처한 기록의 파일 내용과 이미지를 Codex로 전달하여 초안·PARA 연결을 자동 제안할까요?')!=QMessageBox.StandardButton.Yes:return
+            enabled=True
+        self.lib.db.execute("INSERT INTO pc_setting(key,value) VALUES ('codex_auto_consent',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",('yes' if enabled else 'no',))
+        self.lib.db.commit()
+        self.statusBar().showMessage('Codex 자동 처리 켜짐' if enabled else 'Codex 자동 처리 꺼짐')
+        if enabled:self.resume_pending()
+    def resume_pending(self):
+        if self.lib.db.execute("SELECT 1 FROM pc_pending WHERE state IN ('pending','baseline') LIMIT 1").fetchone() and self.auto_consent():
+            self.run_task(process_pending)
+    def capture(self,trigger):
+        auto=self.auto_consent()
+        def task(lib):
+            result,errors=lib.capture(trigger)
+            if errors:
+                result+=f' · 접근 오류 {len(errors)}개'
+            if auto:
+                result+=' · '+process_pending(lib)
+            return result
+        self.run_task(task)
     def draft(self):
-        ids=self.selected()
-        if ids and QMessageBox.question(self,'Codex 기록 처리','선택 기록의 변경 내용과 이미지, 맥락 답변 및 PARA 분류 기준을 Codex에 전달할까요?')==QMessageBox.StandardButton.Yes:
-            self.run_task(lambda lib:generate(lib,ids))
+        if self.auto_consent() or QMessageBox.question(self,'Codex 기록 처리','모든 대기·실패 기록의 내용과 이미지를 Codex에 전달할까요?')==QMessageBox.StandardButton.Yes:
+            self.run_task(lambda lib:process_pending(lib,retry_failed=True))
     def confirm(self):
         ids=self.selected()
         if len(ids)!=1:return
@@ -95,7 +132,7 @@ class Window(QMainWindow):
         self.refresh()
     def add_source(self):
         folder=QFileDialog.getExistingDirectory(self,'수집할 폴더 선택')
-        if folder and QMessageBox.question(self,'폴더 접근 동의',folder+'\n하위 폴더의 파일을 읽고 개인 저장소에 복사합니다.\n설치·임시 파일, .git, node_modules는 제외합니다.\n동의하시겠습니까?')==QMessageBox.StandardButton.Yes:
+        if folder and QMessageBox.question(self,'폴더 접근 동의',folder+'\n하위 폴더의 파일을 읽고 개인 저장소에 복사합니다.\n설치·임시 파일, .git, node_modules는 제외합니다.\nCodex 자동 처리를 켜면 캡처한 파일 내용과 이미지가 Codex로 전달됩니다.\n동의하시겠습니까?')==QMessageBox.StandardButton.Yes:
             try:self.lib.add_source(folder,True)
             except Exception as exc:QMessageBox.warning(self,'등록 실패',str(exc))
     def refresh(self):

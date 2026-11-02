@@ -64,7 +64,7 @@ def generate(lib, ids):
     targets = []
     for rid in ids:
         row = lib.db.execute('SELECT state FROM pc_pending WHERE record_id=?', (rid,)).fetchone()
-        if not row or row[0] not in ('pending', 'baseline'):
+        if not row or row[0] not in ('pending', 'baseline', 'failed'):
             continue
         source = lib.source(rid)
         answers = lib.db.execute('SELECT q.question,a.body FROM context_question q JOIN context_answer a ON a.question_id=q.id WHERE q.record_id=?', (rid,))
@@ -94,3 +94,29 @@ def generate(lib, ids):
         audit_calls(base/'events',targets)
         apply(lib,json.loads((base/'answer.json').read_text(encoding='utf-8'))['records'],[t['id'] for t in targets])
     return f'{len(targets)}개 기록 처리 완료'
+
+
+def process_pending(lib, batch_size=3, generate_fn=None, retry_failed=False):
+    """Process every waiting record in bounded Codex calls; stop on the first failure."""
+    if batch_size < 1:
+        raise ValueError('batch_size must be positive')
+    if generate_fn is None:
+        generate_fn = generate
+    states = "('pending','baseline','failed')" if retry_failed else "('pending','baseline')"
+    ids = [r[0] for r in lib.db.execute(
+        f'SELECT record_id FROM pc_pending WHERE state IN {states} ORDER BY rowid'
+    )]
+    completed = 0
+    for offset in range(0, len(ids), batch_size):
+        batch = ids[offset:offset + batch_size]
+        try:
+            generate_fn(lib, batch)
+        except Exception as exc:
+            with lib.db:
+                lib.db.executemany(
+                    "UPDATE pc_pending SET state='failed',error=? WHERE record_id=? AND state IN ('pending','baseline','failed')",
+                    [(str(exc), rid) for rid in batch],
+                )
+            return f'{completed}개 초안 완료, {len(batch)}개 처리 실패: {exc}'
+        completed += len(batch)
+    return f'{completed}개 초안 처리 완료' if completed else '새로 처리할 기록이 없습니다.'
