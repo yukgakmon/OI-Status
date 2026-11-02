@@ -144,7 +144,12 @@ class Library:
         return f'{count}개 파일 반영', errors
 
     def source(self, rid):
-        return json.loads(self.db.execute('SELECT value FROM pc_setting WHERE key=?',('source:'+rid,)).fetchone()[0])
+        source = json.loads(self.db.execute('SELECT value FROM pc_setting WHERE key=?',('source:'+rid,)).fetchone()[0])
+        event = self.db.execute(
+            'SELECT e.kind FROM record_evidence re JOIN activity_event e ON e.id=re.activity_event_id WHERE re.record_id=?',
+            (rid,)).fetchone()
+        source['file_baseline'] = bool(event and event[0] in ('manual', 'created'))
+        return source
 
     def analyze(self, endpoint='http://127.0.0.1:8080'):
         if not endpoint.startswith(('http://127.0.0.1:', 'http://localhost:')):

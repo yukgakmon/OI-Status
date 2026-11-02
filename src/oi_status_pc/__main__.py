@@ -112,7 +112,8 @@ class Window(QMainWindow):
         links=self.lib.db.execute('SELECT p.name,l.reason,l.state FROM para_link l JOIN para_space p ON p.id=l.para_space_id WHERE l.record_id=?',(rid,)).fetchall()
         questions=self.lib.db.execute('SELECT question,state FROM context_question WHERE record_id=?',(rid,)).fetchall()
         error=self.lib.db.execute('SELECT state,error FROM pc_pending WHERE record_id=?',(rid,)).fetchone()
-        self.preview.setPlainText(r['body']+'\n\n'+('사용자 확정' if r['state']=='confirmed' else 'AI 초안 · 확인 필요')+'\n원래 위치: '+s['path']+'\n근거 커밋: '+s.get('commit','대기')+'\n'+ '\n'.join(' / '.join(x) for x in links)+'\n'+ '\n'.join(' / '.join(x) for x in questions)+'\n처리 상태: '+str(tuple(error)))
+        version_label='파일 기준 버전 · 처음 관찰' if s['file_baseline'] else '수정 버전'
+        self.preview.setPlainText(version_label+'\n'+r['body']+'\n\n'+('사용자 확정' if r['state']=='confirmed' else 'AI 초안 · 확인 필요')+'\n원래 위치: '+s['path']+'\n근거 커밋: '+s.get('commit','대기')+'\n'+ '\n'.join(' / '.join(x) for x in links)+'\n'+ '\n'.join(' / '.join(x) for x in questions)+'\n처리 상태: '+str(tuple(error)))
     def project(self):
         kind,ok=QInputDialog.getItem(self,'PARA 공간','공간',['Project','Area','Recource','Archive'],0,False)
         if not ok:return
