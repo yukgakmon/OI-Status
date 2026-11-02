@@ -2,6 +2,8 @@
 import hashlib
 import json
 import os
+import re
+import tempfile
 import sqlite3
 import subprocess
 import uuid
@@ -31,6 +33,7 @@ class Library:
         self.db.execute('CREATE TABLE IF NOT EXISTS pc_snapshot (path TEXT PRIMARY KEY, root_id TEXT, sha TEXT, record_id TEXT, repo_path TEXT)')
         self.db.execute('CREATE TABLE IF NOT EXISTS pc_pending (record_id TEXT PRIMARY KEY, state TEXT NOT NULL DEFAULT \'pending\', error TEXT)')
         self.db.execute('CREATE TABLE IF NOT EXISTS pc_setting (key TEXT PRIMARY KEY, value TEXT)')
+        self.db.execute('CREATE TABLE IF NOT EXISTS pc_topic(record_id TEXT PRIMARY KEY REFERENCES record(id), name TEXT NOT NULL)')
         if not self.db.execute('SELECT id FROM vault').fetchone():
             v, d = uid(), uid()
             self.db.execute('INSERT INTO vault VALUES (?,?,?)', (v, now(), '개인 Library'))
@@ -65,6 +68,43 @@ class Library:
         self.db.commit()
         return pid
 
+    def version_bytes(self, source):
+        return subprocess.run(['git','-c',f'safe.directory={self.repo.as_posix()}','show',source['commit']+':'+source['repo_path']],cwd=self.repo,capture_output=True,check=True).stdout
+
+    def workspace(self, pid):
+        space = self.db.execute("SELECT name FROM para_space WHERE id=? AND kind='Project'", (pid,)).fetchone()
+        if not space:
+            raise ValueError('Project 공간을 선택하세요.')
+        parent = self.home / 'Project'
+        parent.mkdir(exist_ok=True)
+        slug = re.sub(r'[^\w가-힣 -]', '_', space[0])[:60].strip()
+        folder = parent / (slug + '_' + pid[:8])
+        if folder.exists():
+            return folder
+        ids = [row[0] for row in self.db.execute("SELECT record_id FROM para_link WHERE para_space_id=? AND state='confirmed'", (pid,))]
+        with tempfile.TemporaryDirectory(dir=parent) as tmp:
+            stage = Path(tmp) / 'workspace'
+            stage.mkdir()
+            self.export(ids, space[0], stage/'작업맥락.md')
+            copies = []
+            for rid in ids:
+                source = self.source(rid)
+                relative = Path('자료') / rid / Path(source['path']).name
+                target = stage / relative
+                target.parent.mkdir(parents=True)
+                data = self.version_bytes(source)
+                target.write_bytes(data)
+                copies.append((str(folder / relative),rid))
+            (stage/'AGENTS.md').write_text('작업맥락.md에서 목적과 출처를 확인하세요. 새 산출물과 작업 메모는 이 폴더에 남겨주세요.',encoding='utf-8')
+            root_id = uid()
+            with self.db:
+                self.db.execute("INSERT INTO source_root(id,device_id,kind,location,consented_at) VALUES (?,?,?,?,?)",(root_id,self.device,'folder',str(folder),now()))
+                self.db.execute('INSERT INTO pc_setting VALUES (?,?)',('workspace:'+root_id,pid))
+                for path,rid in copies:
+                    self.db.execute('INSERT INTO pc_setting VALUES (?,?)',('origin:'+path,rid))
+                stage.rename(folder)
+        return folder
+
     def capture(self, trigger='startup'):
         count, errors, events = 0, [], []
         for root in self.db.execute('SELECT * FROM source_root WHERE enabled=1').fetchall():
@@ -76,8 +116,9 @@ class Library:
                 errors.append(f'{base}: 접근할 수 없음')
                 continue
             baseline = not self.db.execute('SELECT 1 FROM pc_setting WHERE key=?',('baseline:'+root['id'],)).fetchone()
+            workspace = self.db.execute('SELECT value FROM pc_setting WHERE key=?',('workspace:'+root['id'],)).fetchone()
             for directory, dirs, files in os.walk(base, followlinks=False):
-                dirs[:] = [d for d in dirs if d not in {'.git','node_modules','__pycache__'} and not (Path(directory)/d).is_symlink() and not (Path(directory)/d).resolve().is_relative_to(self.home)]
+                dirs[:] = [d for d in dirs if d not in {'.git','node_modules','__pycache__'} and not (Path(directory)/d).is_symlink() and (workspace or not (Path(directory)/d).resolve().is_relative_to(self.home))]
                 for name in files:
                     path = Path(directory)/name
                     if path.is_symlink() or path.suffix.lower() in {'.exe','.msi','.tmp','.part','.crdownload'} or name.startswith('~$'):
@@ -109,6 +150,11 @@ class Library:
                         eid=uid()
                         self.db.execute('INSERT INTO activity_event(id,device_id,file_item_id,kind,occurred_at,detected_at) VALUES (?,?,?,?,?,?)',(eid,self.device,fid,'manual' if baseline else 'changed' if old else 'created',now(),now()))
                         self.db.execute('INSERT INTO record_evidence(record_id,activity_event_id,added_at) VALUES (?,?,?)',(rid,eid,now()))
+                        if workspace:
+                            self.db.execute("INSERT INTO para_link(id,record_id,para_space_id,reason,state,created_by) VALUES (?,?,?,?,'confirmed','user')",(uid(),rid,workspace[0],'Project 작업 폴더에서 수집'))
+                            origin=self.db.execute('SELECT value FROM pc_setting WHERE key=?',('origin:'+str(path),)).fetchone()
+                            if origin:
+                                self.db.execute("INSERT INTO record_relation(id,from_record_id,to_record_id,relation_type,reason,state) VALUES (?,?,?,?,?,'confirmed')",(uid(),rid,origin[0],'derived_from','이 버전에서 복사해 작업을 시작함'))
                         events.append((eid,rel))
                         self.db.execute('INSERT INTO pc_snapshot VALUES (?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET sha=excluded.sha,record_id=excluded.record_id',(str(path),root['id'],sha,rid,rel))
                         self.db.execute('INSERT INTO pc_pending(record_id,state) VALUES (?,?)',(rid,'baseline' if baseline else 'pending'))
@@ -190,7 +236,7 @@ class Library:
         self.db.commit()
 
     def search(self, text=''):
-        return self.db.execute('SELECT DISTINCT r.* FROM record r LEFT JOIN para_link l ON l.record_id=r.id LEFT JOIN para_space p ON p.id=l.para_space_id LEFT JOIN context_question q ON q.record_id=r.id LEFT JOIN context_answer a ON a.question_id=q.id WHERE r.title LIKE ? OR r.body LIKE ? OR p.name LIKE ? OR a.body LIKE ? ORDER BY r.created_at DESC', tuple('%'+text+'%' for _ in range(4))).fetchall()
+        return self.db.execute('SELECT DISTINCT r.* FROM record r LEFT JOIN para_link l ON l.record_id=r.id LEFT JOIN para_space p ON p.id=l.para_space_id LEFT JOIN context_question q ON q.record_id=r.id LEFT JOIN context_answer a ON a.question_id=q.id WHERE r.title LIKE ? OR r.body LIKE ? OR p.name LIKE ? OR a.body LIKE ? OR EXISTS (SELECT 1 FROM pc_topic t WHERE t.record_id=r.id AND t.name LIKE ?) ORDER BY r.created_at DESC', tuple('%'+text+'%' for _ in range(5))).fetchall()
 
     def export(self,ids,purpose,target):
         target=Path(target)

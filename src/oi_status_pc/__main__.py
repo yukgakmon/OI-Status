@@ -1,4 +1,6 @@
 import sys
+from datetime import datetime
+from .navigation import ParaGraph, setup_library
 import json
 import subprocess
 import ctypes
@@ -40,6 +42,11 @@ class Window(QMainWindow):
         self.resize(1050,720)
         widget=QWidget(); self.setCentralWidget(widget)
         layout=QVBoxLayout(widget)
+        self.navigation=QTabWidget()
+        for name in ('오늘의 변화', '자료 찾기', 'PARA 그래프'):
+            self.navigation.addTab(QWidget(),name)
+        self.navigation.setMaximumHeight(self.navigation.tabBar().sizeHint().height()+6)
+        layout.addWidget(self.navigation)
         self.buttons=[]
         row=QHBoxLayout(); layout.addLayout(row)
         for title,action in [('수집 폴더 동의',self.add_source),('지금 기록',lambda:self.capture('manual')),('시작 시 정리',self.startup),('대기 기록 재처리',self.draft),('자동 처리 설정',self.toggle_auto),('PARA 공간 만들기',self.project)]:
@@ -47,6 +54,10 @@ class Window(QMainWindow):
         login=QPushButton('Windows 로그인 수집 설정')
         login.clicked.connect(self.toggle_login)
         layout.addWidget(login)
+        settings=self.menuBar().addMenu('설정 및 수집')
+        for control in [*self.buttons,login]:
+            settings.addAction(control.text(),control.click)
+            control.hide()
         history=QPushButton('파일 변화 이력')
         history.clicked.connect(self.show_history)
         layout.addWidget(history)
@@ -90,13 +101,41 @@ class Window(QMainWindow):
         row=QHBoxLayout();layout.addLayout(row)
         for title,action in [('현재 원본 열기',self.open_source),('PARA 연결·수정',self.link),('초안 수정·확정',self.confirm),('선택 자료 내보내기',self.export)]:
             button=QPushButton(title);button.clicked.connect(action);row.addWidget(button);self.buttons.append(button)
+        self.journal=QTextEdit()
+        self.journal.setMaximumHeight(85)
+        self.journal.setPlaceholderText('오늘 떠오른 생각이나 메모를 자유롭게 남겨보세요.')
+        self.note_key='journal:'+datetime.now().date().isoformat()
+        saved=self.lib.db.execute('SELECT value FROM pc_setting WHERE key=?',(self.note_key,)).fetchone()
+        self.journal.setPlainText(saved[0] if saved else '')
+        self.journal.textChanged.connect(self.save_note)
+        layout.addWidget(self.journal)
+        self.graph=ParaGraph(self.lib,self)
+        layout.addWidget(self.graph,1)
+        self.navigation.currentChanged.connect(self.switch_view)
+        self.switch_view()
+        self.reuse_button=QPushButton('선택 자료로 Project 시작')
+        self.reuse_button.clicked.connect(self.reuse_records)
+        layout.addWidget(self.reuse_button)
+        self.download_button=QPushButton('선택한 버전 저장')
+        self.download_button.clicked.connect(self.download_record)
+        layout.addWidget(self.download_button)
+        self.folder_button=QPushButton('이 Project의 AI 작업 폴더 열기')
+        self.folder_button.clicked.connect(self.workspace)
+        layout.addWidget(self.folder_button)
+        self.switch_view()
         self.refresh_spaces()
         self.statusBar().showMessage('시험 폴더부터 사용하세요. 수집은 폴더 동의 후 실행됩니다.')
         self.hotkey=False
         if sys.platform=='win32':
             self.hotkey=bool(ctypes.windll.user32.RegisterHotKey(wintypes.HWND(int(self.winId())), 1734, 0x4000|2|4, ord('R')))
             self.statusBar().showMessage('지금 기록 단축키: Ctrl+Shift+R' if self.hotkey else '단축키 사용 중 · 지금 기록 버튼을 이용하세요')
-        QTimer.singleShot(0,self.startup if login_capture else self.resume_pending)
+        first=self.lib.db.execute("DELETE FROM pc_setting WHERE key='first_capture'").rowcount
+        self.lib.db.commit()
+        QTimer.singleShot(0,self.startup if login_capture or first else self.resume_pending)
+
+    def save_note(self):
+        with self.lib.db:
+            self.lib.db.execute('INSERT OR REPLACE INTO pc_setting VALUES (?,?)',(self.note_key,self.journal.toPlainText()))
 
     def nativeEvent(self,event_type,message):
         if sys.platform=='win32':
@@ -133,6 +172,23 @@ class Window(QMainWindow):
             self.statusBar().showMessage('로그인 수집 꺼짐' if enabled else '로그인 수집 켜짐')
         except OSError as exc:
             QMessageBox.warning(self,name,str(exc))
+
+    def switch_view(self,*args):
+        mode=self.navigation.currentIndex()
+        for widget in (self.purpose,self.query,self.intent,self.spaces,self.space_info):
+            widget.setVisible(mode==1)
+        if hasattr(self,'reuse_button'):
+            self.reuse_button.setVisible(mode==1)
+            self.download_button.setVisible(mode==1)
+            self.folder_button.setVisible(mode==1)
+        self.journal.setVisible(mode==0)
+        self.graph.setVisible(mode==2)
+        self.items.setVisible(mode!=2)
+        self.tabs.setVisible(mode!=2)
+        for button in self.buttons[-4:]:
+            button.setVisible(mode==1)
+        self.refresh()
+        if mode==1:self.query.setFocus()
 
     def selected(self):
         return [item.data(256) for item in self.items.selectedItems()]
@@ -322,7 +378,11 @@ class Window(QMainWindow):
             names={r['id']:r['title'] for r in candidates(self.lib)}
             self.link_reason.setText('기존 Project에 연결할 후보\n'+'\n'.join(names.get(m['record_id'],'기록 변경됨')+' · '+m['reason'] for m in self.matches))
         self.items.clear()
-        space_id=self.spaces.currentData()
+        mode=self.navigation.currentIndex()
+        if mode==2:self.graph.reload()
+        self.project_card.setVisible(visible and mode==0)
+        self.link_card.setVisible(bool(self.matches) and mode==0)
+        space_id=self.spaces.currentData() if mode==1 else None
         if space_id:
             space=self.lib.db.execute('SELECT grouping_criterion FROM para_space WHERE id=?',(space_id,)).fetchone()
             linked={row[0] for row in self.lib.db.execute('SELECT record_id FROM para_link WHERE para_space_id=? AND state IN (\'confirmed\',\'proposed\')',(space_id,))}
@@ -333,7 +393,11 @@ class Window(QMainWindow):
         groups = {label: [] for label in ('내 답변 필요', '초안 검토 가능', '처리 대기', '처리 실패', '확정됨')}
         states = dict(self.lib.db.execute('SELECT record_id,state FROM pc_pending'))
         questions = dict(self.lib.db.execute("SELECT record_id,question FROM context_question WHERE state='open' ORDER BY rowid"))
-        for record in self.lib.search(self.query.text()):
+        contexts=dict(self.lib.db.execute("SELECT l.record_id, group_concat(p.name,' · ') FROM para_link l JOIN para_space p ON p.id=l.para_space_id WHERE l.state='confirmed' GROUP BY l.record_id"))
+        topics=dict(self.lib.db.execute('SELECT record_id,name FROM pc_topic'))
+        for record in self.lib.search(self.query.text() if mode==1 else ""):
+            if mode==0 and record['id'] not in questions and datetime.fromisoformat(record['created_at']).astimezone().date()!=datetime.now().date():
+                continue
             if linked is not None and record['id'] not in linked:
                 continue
             rid = record['id']
@@ -344,7 +408,10 @@ class Window(QMainWindow):
             title = record['title']
             if label == '내 답변 필요' and rid in questions:
                 title += '\n    ' + questions[rid]
-            groups[label].append((rid, title))
+            if mode==0 and rid not in questions:
+                label=contexts.get(rid,'아직 연결되지 않은 변화')
+                if rid in topics:label+=' › '+topics[rid]
+            groups.setdefault(label,[]).append((rid, title))
         for label, records in groups.items():
             if not records:
                 continue
@@ -498,6 +565,49 @@ class Window(QMainWindow):
             path=Path(self.lib.source(self.selected()[0])['path'])
             if path.exists():QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
             else:QMessageBox.information(self,'원본 위치 변경','원래 위치에 파일이 없습니다. 저장된 커밋의 파일은 보관되어 있습니다.')
+    def download_record(self):
+        ids=self.selected()
+        if len(ids)!=1:
+            self.statusBar().showMessage('저장할 기록 하나를 선택하세요.')
+            return
+        source=self.lib.source(ids[0])
+        path,_=QFileDialog.getSaveFileName(self,'선택한 버전 저장',Path(source['path']).name)
+        if path:
+            from PySide6.QtCore import QSaveFile,QIODevice
+            try:
+                data=self.lib.version_bytes(source)
+                target=QSaveFile(path)
+                if not target.open(QIODevice.OpenModeFlag.WriteOnly) or target.write(data)!=len(data) or not target.commit():
+                    raise OSError(target.errorString())
+            except Exception as exc:
+                QMessageBox.warning(self,'저장 실패',str(exc))
+
+    def reuse_records(self):
+        ids=self.selected()
+        if not ids:return
+        name,ok=QInputDialog.getText(self,'새 Project','이 자료로 무엇을 할까요?',text=self.intent.text())
+        if not ok or not name.strip():return
+        from .core import uid
+        pid=self.lib.project(name.strip(),name.strip())
+        with self.lib.db:
+            for rid in ids:
+                self.lib.db.execute("INSERT INTO para_link(id,record_id,para_space_id,reason,state,created_by) VALUES (?,?,?,?,'confirmed','user')",(uid(),rid,pid,'이 작업에 활용할 자료로 선택'))
+        self.query.clear()
+        self.refresh_spaces()
+        self.spaces.setCurrentIndex(self.spaces.findData(pid))
+
+    def workspace(self):
+        pid=self.spaces.currentData()
+        if not pid:
+            QMessageBox.information(self,'작업 폴더','자료를 모을 Project를 선택하세요.')
+            return
+        try:
+            folder=self.lib.workspace(pid)
+        except Exception as exc:
+            QMessageBox.warning(self,'작업 폴더',str(exc))
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
     def export(self):
         if not self.selected():return
         path,_=QFileDialog.getSaveFileName(self,'선택한 맥락 저장','OI_context.md','Markdown (*.md)')
@@ -512,8 +622,7 @@ class Window(QMainWindow):
 def main():
     app=QApplication(sys.argv)
     home=(sys.argv[sys.argv.index('--home')+1] if '--home' in sys.argv and
-          sys.argv.index('--home')+1 < len(sys.argv) else
-          QFileDialog.getExistingDirectory(None,'OI Status 개인 데이터 저장 폴더 선택'))
+          sys.argv.index('--home')+1 < len(sys.argv) else setup_library())
     if not home:return
     window=Window(home,login_capture='--login-capture' in sys.argv);window.show();sys.exit(app.exec())
 
