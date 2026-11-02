@@ -1,9 +1,9 @@
 import sys
-import subprocess
 from pathlib import Path
 from PySide6.QtCore import QThread, Signal, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QPushButton,QLineEdit,QListWidget,QListWidgetItem,QTextEdit,QFileDialog,QMessageBox,QInputDialog,QComboBox,QAbstractItemView)
+from .codex_drafts import generate
 from .core import Library
 
 class Task(QThread):
@@ -27,14 +27,13 @@ class Window(QMainWindow):
         super().__init__()
         self.lib=Library(home)
         self.worker=None
-        self.server=None
         self.setWindowTitle('OI Status · Library / Supporter — 개발 프로토타입')
         self.resize(1050,720)
         widget=QWidget(); self.setCentralWidget(widget)
         layout=QVBoxLayout(widget)
         self.buttons=[]
         row=QHBoxLayout(); layout.addLayout(row)
-        for title,action in [('수집 폴더 동의',self.add_source),('지금 기록',lambda:self.run_task(lambda lib:lib.capture('manual'))),('시작 시 정리',self.startup),('로컬 모델 실행',self.start_model),('AI 초안 생성',lambda:self.run_task(lambda lib:f'{lib.analyze()}개 초안 생성')),('PARA 공간 만들기',self.project)]:
+        for title,action in [('수집 폴더 동의',self.add_source),('지금 기록',lambda:self.run_task(lambda lib:lib.capture('manual'))),('시작 시 정리',self.startup),('선택 기록 Codex 초안',self.draft),('PARA 공간 만들기',self.project)]:
             button=QPushButton(title);button.clicked.connect(action);row.addWidget(button);self.buttons.append(button)
         self.purpose=QComboBox();self.purpose.addItems(['과거 기록 찾기','중단한 일 이어 하기','새 결과물에 활용하기']);layout.addWidget(self.purpose)
         self.query=QLineEdit();self.query.setPlaceholderText('찾을 주제 또는 Project 이름');self.query.textChanged.connect(self.refresh);layout.addWidget(self.query)
@@ -42,7 +41,7 @@ class Window(QMainWindow):
         self.items=QListWidget();self.items.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection);self.items.itemSelectionChanged.connect(self.detail);layout.addWidget(self.items)
         self.preview=QTextEdit();self.preview.setReadOnly(True);layout.addWidget(self.preview)
         row=QHBoxLayout();layout.addLayout(row)
-        for title,action in [('현재 원본 열기',self.open_source),('PARA 연결·수정',self.link),('맥락 답변',self.answer),('선택 자료 내보내기',self.export)]:
+        for title,action in [('현재 원본 열기',self.open_source),('PARA 연결·수정',self.link),('맥락 답변',self.answer),('초안 수정·확정',self.confirm),('선택 자료 내보내기',self.export)]:
             button=QPushButton(title);button.clicked.connect(action);row.addWidget(button);self.buttons.append(button)
         self.refresh()
         self.statusBar().showMessage('시험 폴더부터 사용하세요. 수집은 폴더 동의 후 실행됩니다.')
@@ -61,10 +60,39 @@ class Window(QMainWindow):
         self.statusBar().showMessage(message)
         self.refresh()
     def startup(self):
-        def action(lib):
-            result=lib.capture('startup')
-            return f'{result}; AI 초안 {lib.analyze()}개'
-        self.run_task(action)
+        self.run_task(lambda lib:lib.capture('startup'))
+    def draft(self):
+        ids=self.selected()
+        if ids and QMessageBox.question(self,'Codex 기록 처리','선택 기록의 변경 내용과 이미지, 맥락 답변 및 PARA 분류 기준을 Codex에 전달할까요?')==QMessageBox.StandardButton.Yes:
+            self.run_task(lambda lib:generate(lib,ids))
+    def confirm(self):
+        ids=self.selected()
+        if len(ids)!=1:return
+        rid=ids[0]
+        row=self.lib.db.execute("SELECT r.body FROM record r JOIN pc_pending p ON p.record_id=r.id WHERE r.id=? AND r.state='draft' AND p.state='ready'",(rid,)).fetchone()
+        if not row:
+            self.statusBar().showMessage('처리된 초안 한 개를 선택하세요.');return
+        body,ok=QInputDialog.getMultiLineText(self,'기록 검토','확정할 기록 내용',row[0])
+        if not ok or not body.strip():return
+        proposal=self.lib.db.execute("SELECT p.id,p.name,l.reason FROM para_link l JOIN para_space p ON p.id=l.para_space_id WHERE l.record_id=? AND l.state='proposed'",(rid,)).fetchone()
+        chosen=None
+        if proposal:
+            spaces=self.lib.db.execute("SELECT id,name FROM para_space ORDER BY name").fetchall()
+            labels=[r['name']+' / '+r['id'][:8] for r in spaces]+['연결 없이 확정']
+            default=next(i for i,r in enumerate(spaces) if r['id']==proposal['id'])
+            choice,ok=QInputDialog.getItem(self,'PARA 연결 검토',proposal['reason'],labels,default,False)
+            if not ok:return
+            index=labels.index(choice)
+            if index<len(spaces):chosen=spaces[index]['id']
+        with self.lib.db:
+            if proposal:
+                self.lib.db.execute("UPDATE para_link SET state='rejected' WHERE record_id=? AND state='proposed'",(rid,))
+                if chosen:
+                    from .core import uid
+                    reason=proposal['reason'] if chosen==proposal['id'] else '사용자가 검토 후 선택'
+                    self.lib.db.execute("INSERT INTO para_link(id,record_id,para_space_id,reason,state,created_by) VALUES (?,?,?,?,'confirmed','user') ON CONFLICT(record_id,para_space_id) DO UPDATE SET state='confirmed',reason=excluded.reason",(uid(),rid,chosen,reason))
+            self.lib.db.execute("UPDATE record SET body=?,state='confirmed',updated_at=CURRENT_TIMESTAMP WHERE id=?",(body.strip(),rid))
+        self.refresh()
     def add_source(self):
         folder=QFileDialog.getExistingDirectory(self,'수집할 폴더 선택')
         if folder and QMessageBox.question(self,'폴더 접근 동의',folder+'\n하위 폴더의 파일을 읽고 개인 저장소에 복사합니다.\n설치·임시 파일, .git, node_modules는 제외합니다.\n동의하시겠습니까?')==QMessageBox.StandardButton.Yes:
@@ -76,14 +104,15 @@ class Window(QMainWindow):
             item=QListWidgetItem(r['title']+' — '+r['state']);item.setData(256,r['id']);self.items.addItem(item)
     def detail(self):
         ids=self.selected()
-        if not ids:return
+        if not ids:
+            self.preview.clear();return
         rid=ids[0]
         r=self.lib.db.execute('SELECT * FROM record WHERE id=?',(rid,)).fetchone()
         s=self.lib.source(rid)
         links=self.lib.db.execute('SELECT p.name,l.reason,l.state FROM para_link l JOIN para_space p ON p.id=l.para_space_id WHERE l.record_id=?',(rid,)).fetchall()
         questions=self.lib.db.execute('SELECT question,state FROM context_question WHERE record_id=?',(rid,)).fetchall()
         error=self.lib.db.execute('SELECT state,error FROM pc_pending WHERE record_id=?',(rid,)).fetchone()
-        self.preview.setPlainText(r['body']+'\n\nAI 초안 · 확인 필요\n원래 위치: '+s['path']+'\n근거 커밋: '+s.get('commit','대기')+'\n'+ '\n'.join(' / '.join(x) for x in links)+'\n'+ '\n'.join(' / '.join(x) for x in questions)+'\n처리 상태: '+str(tuple(error)))
+        self.preview.setPlainText(r['body']+'\n\n'+('사용자 확정' if r['state']=='confirmed' else 'AI 초안 · 확인 필요')+'\n원래 위치: '+s['path']+'\n근거 커밋: '+s.get('commit','대기')+'\n'+ '\n'.join(' / '.join(x) for x in links)+'\n'+ '\n'.join(' / '.join(x) for x in questions)+'\n처리 상태: '+str(tuple(error)))
     def project(self):
         kind,ok=QInputDialog.getItem(self,'PARA 공간','공간',['Project','Area','Recource','Archive'],0,False)
         if not ok:return
@@ -112,7 +141,10 @@ class Window(QMainWindow):
         if ok and answer.strip():
             from .core import uid,now
             self.lib.db.execute('INSERT INTO context_answer(id,question_id,body,answered_at) VALUES (?,?,?,?)',(uid(),q['id'],answer,now()))
-            self.lib.db.execute("UPDATE context_question SET state='answered' WHERE id=?",(q['id'],));self.lib.db.commit();self.detail()
+            self.lib.db.execute("UPDATE context_question SET state='answered' WHERE id=?",(q['id'],))
+            self.lib.db.execute("UPDATE pc_pending SET state='pending' WHERE record_id=? AND state='awaiting_context'",(q['record_id'],))
+            self.lib.db.commit();self.detail()
+            self.draft()
     def open_source(self):
         if self.selected():
             path=Path(self.lib.source(self.selected()[0])['path'])
@@ -124,20 +156,9 @@ class Window(QMainWindow):
         if path:
             try:self.lib.export(self.selected(),self.purpose.currentText()+' / '+self.intent.text(),path)
             except Exception as exc:QMessageBox.warning(self,'내보내기 실패',str(exc))
-    def start_model(self):
-        if self.server and self.server.poll() is None:return
-        exe,_=QFileDialog.getOpenFileName(self,'llama-server.exe 선택','','Executable (*.exe)')
-        if not exe:return
-        model,_=QFileDialog.getOpenFileName(self,'Gemma GGUF 모델 선택','','GGUF (*.gguf)')
-        if not model:return
-        try:
-            self.server=subprocess.Popen([exe,'-m',model,'--host','127.0.0.1','--port','8080','-c','8192','-ngl','99'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
-            self.statusBar().showMessage('모델을 불러오는 중입니다. 잠시 후 AI 초안 생성을 누르세요.')
-        except OSError as exc:QMessageBox.warning(self,'모델 실행 실패',str(exc))
     def closeEvent(self,event):
         if self.worker and self.worker.isRunning():
             QMessageBox.information(self,'처리 중','현재 작업이 끝난 뒤 닫아주세요.');event.ignore();return
-        if self.server and self.server.poll() is None:self.server.terminate()
         self.lib.db.close();event.accept()
 
 def main():
