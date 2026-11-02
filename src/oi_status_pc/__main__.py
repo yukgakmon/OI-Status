@@ -101,6 +101,13 @@ class Window(QMainWindow):
         row=QHBoxLayout();layout.addLayout(row)
         for title,action in [('현재 원본 열기',self.open_source),('PARA 연결·수정',self.link),('초안 수정·확정',self.confirm),('선택 자료 내보내기',self.export)]:
             button=QPushButton(title);button.clicked.connect(action);row.addWidget(button);self.buttons.append(button)
+        self.accept_button=QPushButton('선택한 Project 연결 확정')
+        self.accept_button.clicked.connect(self.accept_proposed_links)
+        layout.addWidget(self.accept_button)
+        self.change_link_button=QPushButton('선택 기록을 다른 공간에 연결')
+        self.change_link_button.clicked.connect(self.link)
+        layout.addWidget(self.change_link_button)
+        self.items.itemSelectionChanged.connect(self.update_accept_button)
         self.journal=QTextEdit()
         self.journal.setMaximumHeight(85)
         self.journal.setPlaceholderText('오늘 떠오른 생각이나 메모를 자유롭게 남겨보세요.')
@@ -182,6 +189,9 @@ class Window(QMainWindow):
             self.download_button.setVisible(mode==1)
             self.folder_button.setVisible(mode==1)
         self.journal.setVisible(mode==0)
+        self.accept_button.setVisible(mode==0)
+        self.change_link_button.setVisible(mode==0)
+        self.update_accept_button()
         self.graph.setVisible(mode==2)
         self.items.setVisible(mode!=2)
         self.tabs.setVisible(mode!=2)
@@ -189,6 +199,34 @@ class Window(QMainWindow):
             button.setVisible(mode==1)
         self.refresh()
         if mode==1:self.query.setFocus()
+
+    def update_accept_button(self):
+        if not hasattr(self,'accept_button'):
+            return
+        ids=self.selected()
+        count=0
+        if ids:
+            marks=','.join('?' for _ in ids)
+            count=self.lib.db.execute(
+                f"SELECT count(*) FROM para_link WHERE state='proposed' AND record_id IN ({marks})",
+                ids
+            ).fetchone()[0]
+        self.change_link_button.setEnabled(bool(ids))
+        self.accept_button.setEnabled(count>0)
+        self.accept_button.setText(f'선택한 연결 제안 {count}건 확정' if count else '연결 제안 기록을 선택하세요')
+
+    def accept_proposed_links(self):
+        ids=self.selected()
+        if not ids:
+            return
+        marks=','.join('?' for _ in ids)
+        with self.lib.db:
+            count=self.lib.db.execute(
+                f"UPDATE para_link SET state='confirmed',created_by='user' "
+                f"WHERE state='proposed' AND record_id IN ({marks})",ids
+            ).rowcount
+        self.refresh_spaces()
+        self.statusBar().showMessage(f'Project 연결 {count}건을 확정했습니다.')
 
     def selected(self):
         return [item.data(256) for item in self.items.selectedItems()]
@@ -440,6 +478,7 @@ class Window(QMainWindow):
                 item = QListWidgetItem(title)
                 item.setData(256, rid)
                 self.items.addItem(item)
+        self.update_accept_button()
     def refresh_spaces(self):
         selected=self.spaces.currentData()
         self.spaces.blockSignals(True)
@@ -553,16 +592,38 @@ class Window(QMainWindow):
         self.refresh_spaces()
         self.statusBar().showMessage('추천 기록을 Project에 연결했습니다.')
     def link(self):
-        if not self.selected():return
-        spaces=self.lib.db.execute('SELECT * FROM para_space').fetchall()
-        if not spaces:return
-        labels=[r['kind']+' / '+r['name']+' / '+r['id'][:8] for r in spaces]
-        choice,ok=QInputDialog.getItem(self,'PARA 연결','연결할 공간',labels,0,False)
-        if ok:
-            reason,ok=QInputDialog.getText(self,'연결 이유','이 기록이 필요한 이유')
-            if ok:
-                for rid in self.selected():self.lib.link(rid,spaces[labels.index(choice)]['id'],reason)
-                self.detail()
+        ids=self.selected()
+        if not ids:return
+        spaces=self.lib.db.execute('SELECT * FROM para_space ORDER BY kind,name').fetchall()
+        labels=[r['kind']+' / '+r['name'] for r in spaces]+['+ 새 Project 만들기']
+        choice,ok=QInputDialog.getItem(self,'PARA 연결 변경','연결할 공간',labels,0,False)
+        if not ok:return
+        if choice==labels[-1]:
+            name,ok=QInputDialog.getText(self,'새 Project','Project 이름')
+            if not ok or not name.strip():return
+            criterion,ok=QInputDialog.getText(self,'새 Project','이 자료를 함께 묶는 기준',text=name.strip())
+            if not ok or not criterion.strip():return
+            pid=self.lib.project(name.strip(),criterion.strip())
+        else:
+            pid=spaces[labels.index(choice)]['id']
+        from .core import uid
+        marks=','.join('?' for _ in ids)
+        with self.lib.db:
+            self.lib.db.execute(
+                f"UPDATE para_link SET state='rejected' WHERE state='proposed' AND record_id IN ({marks})",
+                ids
+            )
+            for rid in ids:
+                self.lib.db.execute(
+                    """INSERT INTO para_link(id,record_id,para_space_id,reason,state,created_by)
+                    VALUES (?,?,?,?,'confirmed','user')
+                    ON CONFLICT(record_id,para_space_id)
+                    DO UPDATE SET state='confirmed',reason=excluded.reason,created_by='user'""",
+                    (uid(),rid,pid,'사용자가 선택한 공간')
+                )
+        self.refresh_spaces()
+        self.statusBar().showMessage(f'선택한 기록 {len(ids)}건을 원하는 공간에 연결했습니다.')
+
     def answer(self):
         if not self.selected():return
         q=self.lib.db.execute("SELECT * FROM context_question WHERE record_id=? AND state='open' LIMIT 1",(self.selected()[0],)).fetchone()
