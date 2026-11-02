@@ -40,8 +40,19 @@ class Window(QMainWindow):
         self.intent=QLineEdit();self.intent.setPlaceholderText('활용 목적: 예) 토익 공부 경험으로 유튜브 영상 만들기');layout.addWidget(self.intent)
         self.items=QListWidget();self.items.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection);self.items.itemSelectionChanged.connect(self.detail);layout.addWidget(self.items)
         self.preview=QTextEdit();self.preview.setReadOnly(True);layout.addWidget(self.preview)
+        self.answer_row=QWidget()
+        answer_layout=QHBoxLayout(self.answer_row)
+        self.answer_input=QLineEdit()
+        self.answer_input.setPlaceholderText('답변을 입력하고 Enter를 누르세요')
+        self.answer_input.returnPressed.connect(self.answer)
+        answer_layout.addWidget(self.answer_input)
+        submit=QPushButton('확인')
+        submit.clicked.connect(self.answer)
+        answer_layout.addWidget(submit)
+        layout.addWidget(self.answer_row)
+        self.answer_row.hide()
         row=QHBoxLayout();layout.addLayout(row)
-        for title,action in [('현재 원본 열기',self.open_source),('PARA 연결·수정',self.link),('맥락 답변',self.answer),('초안 수정·확정',self.confirm),('선택 자료 내보내기',self.export)]:
+        for title,action in [('현재 원본 열기',self.open_source),('PARA 연결·수정',self.link),('초안 수정·확정',self.confirm),('선택 자료 내보내기',self.export)]:
             button=QPushButton(title);button.clicked.connect(action);row.addWidget(button);self.buttons.append(button)
         self.refresh()
         self.statusBar().showMessage('시험 폴더부터 사용하세요. 수집은 폴더 동의 후 실행됩니다.')
@@ -52,12 +63,14 @@ class Window(QMainWindow):
     def run_task(self,action):
         if self.worker and self.worker.isRunning():return
         for b in self.buttons:b.setEnabled(False)
+        self.answer_row.setEnabled(False)
         self.worker=Task(self.lib.home,action)
         self.worker.result.connect(self.finished)
         self.worker.start()
         self.statusBar().showMessage('처리 중…')
     def finished(self,message):
         for b in self.buttons:b.setEnabled(True)
+        self.answer_row.setEnabled(True)
         self.statusBar().showMessage(message)
         self.refresh()
     def startup(self):
@@ -165,6 +178,8 @@ class Window(QMainWindow):
                 self.items.addItem(item)
     def detail(self):
         ids=self.selected()
+        self.answer_input.clear()
+        self.answer_row.hide()
         if not ids:
             self.preview.clear();return
         rid=ids[0]
@@ -172,6 +187,7 @@ class Window(QMainWindow):
         s=self.lib.source(rid)
         links=self.lib.db.execute('SELECT p.name,l.reason,l.state FROM para_link l JOIN para_space p ON p.id=l.para_space_id WHERE l.record_id=?',(rid,)).fetchall()
         questions=self.lib.db.execute('SELECT question,state FROM context_question WHERE record_id=?',(rid,)).fetchall()
+        self.answer_row.setVisible(len(ids)==1 and any(q['state']=='open' for q in questions))
         error=self.lib.db.execute('SELECT state,error FROM pc_pending WHERE record_id=?',(rid,)).fetchone()
         version_label='파일 기준 버전 · 처음 관찰' if s['file_baseline'] else '수정 버전'
         self.preview.setPlainText(version_label+'\n'+r['body']+'\n\n'+('사용자 확정' if r['state']=='confirmed' else 'AI 초안 · 확인 필요')+'\n원래 위치: '+s['path']+'\n근거 커밋: '+s.get('commit','대기')+'\n'+ '\n'.join(' / '.join(x) for x in links)+'\n'+ '\n'.join(' / '.join(x) for x in questions)+'\n처리 상태: '+str(tuple(error)))
@@ -199,8 +215,8 @@ class Window(QMainWindow):
         if not self.selected():return
         q=self.lib.db.execute("SELECT * FROM context_question WHERE record_id=? AND state='open' LIMIT 1",(self.selected()[0],)).fetchone()
         if not q:return
-        answer,ok=QInputDialog.getText(self,'맥락 보완',q['question'])
-        if ok and answer.strip():
+        answer=self.answer_input.text().strip()
+        if answer and self.answer_row.isEnabled() and len(self.selected())==1:
             from .core import uid,now
             self.lib.db.execute('INSERT INTO context_answer(id,question_id,body,answered_at) VALUES (?,?,?,?)',(uid(),q['id'],answer,now()))
             self.lib.db.execute("UPDATE context_question SET state='answered' WHERE id=?",(q['id'],))
