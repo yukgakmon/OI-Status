@@ -1,6 +1,6 @@
 import sys
 from pathlib import Path
-from PySide6.QtCore import QThread, Signal, QUrl, QTimer
+from PySide6.QtCore import QThread, Signal, QUrl, QTimer, Qt
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QPushButton,QLineEdit,QListWidget,QListWidgetItem,QTextEdit,QFileDialog,QMessageBox,QInputDialog,QComboBox,QAbstractItemView)
 from .codex_drafts import process_pending
@@ -137,8 +137,32 @@ class Window(QMainWindow):
             except Exception as exc:QMessageBox.warning(self,'등록 실패',str(exc))
     def refresh(self):
         self.items.clear()
-        for r in self.lib.search(self.query.text()):
-            item=QListWidgetItem(r['title']+' — '+r['state']);item.setData(256,r['id']);self.items.addItem(item)
+        groups = {label: [] for label in ('내 답변 필요', '초안 검토 가능', '처리 대기', '처리 실패', '확정됨')}
+        states = dict(self.lib.db.execute('SELECT record_id,state FROM pc_pending'))
+        questions = dict(self.lib.db.execute("SELECT record_id,question FROM context_question WHERE state='open' ORDER BY rowid"))
+        for record in self.lib.search(self.query.text()):
+            rid = record['id']
+            label = {'awaiting_context': '내 답변 필요', 'ready': '초안 검토 가능',
+                     'failed': '처리 실패'}.get(states.get(rid), '처리 대기')
+            if record['state'] == 'confirmed':
+                label = '확정됨'
+            title = record['title']
+            if label == '내 답변 필요' and rid in questions:
+                title += '\n    ' + questions[rid]
+            groups[label].append((rid, title))
+        for label, records in groups.items():
+            if not records:
+                continue
+            header = QListWidgetItem(f'{label} · {len(records)}건')
+            header.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            font = header.font()
+            font.setBold(True)
+            header.setFont(font)
+            self.items.addItem(header)
+            for rid, title in records:
+                item = QListWidgetItem(title)
+                item.setData(256, rid)
+                self.items.addItem(item)
     def detail(self):
         ids=self.selected()
         if not ids:
