@@ -10,6 +10,8 @@ class LibraryTests(unittest.TestCase):
             lib=Library(base/'vault')
             try:
                 with self.assertRaises(PermissionError):lib.add_source(source)
+                with self.assertRaisesRegex(ValueError, 'Library'):
+                    lib.add_source(base, True)
                 lib.add_source(source,True)
                 with self.assertRaises(ValueError):lib.add_source(source,True)
                 file=source/'toeic.md';file.write_text('시제 오답',encoding='utf-8')

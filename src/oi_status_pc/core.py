@@ -48,8 +48,8 @@ class Library:
         if not consent:
             raise PermissionError('폴더 사용 동의가 필요합니다.')
         path = Path(path).resolve()
-        if not path.is_dir() or path.is_relative_to(self.home):
-            raise ValueError('앱 저장소 외부의 작업 폴더를 선택하세요.')
+        if not path.is_dir() or path.is_relative_to(self.home) or self.home.is_relative_to(path):
+            raise ValueError('개인 Library 저장소를 포함하지 않는 작업 폴더를 선택하세요.')
         for row in self.db.execute('SELECT location FROM source_root WHERE enabled=1'):
             other = Path(row[0])
             if path.is_relative_to(other) or other.is_relative_to(path):
@@ -69,6 +69,9 @@ class Library:
         count, errors, events = 0, [], []
         for root in self.db.execute('SELECT * FROM source_root WHERE enabled=1').fetchall():
             base = Path(root['location'])
+            if self.home.is_relative_to(base):
+                errors.append(f'{base}: 개인 Library를 포함하는 폴더는 수집할 수 없음')
+                continue
             if not base.is_dir():
                 errors.append(f'{base}: 접근할 수 없음')
                 continue
