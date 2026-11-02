@@ -40,6 +40,12 @@ class Window(QMainWindow):
             button=QPushButton(title);button.clicked.connect(action);row.addWidget(button);self.buttons.append(button)
         self.purpose=QComboBox();self.purpose.addItems(['과거 기록 찾기','중단한 일 이어 하기','새 결과물에 활용하기']);layout.addWidget(self.purpose)
         self.query=QLineEdit();self.query.setPlaceholderText('찾을 주제 또는 Project 이름');self.query.textChanged.connect(self.refresh);layout.addWidget(self.query)
+        self.spaces=QComboBox()
+        self.spaces.currentIndexChanged.connect(self.refresh)
+        layout.addWidget(self.spaces)
+        self.space_info=QLabel()
+        self.space_info.setWordWrap(True)
+        layout.addWidget(self.space_info)
         self.intent=QLineEdit();self.intent.setPlaceholderText('활용 목적: 예) 토익 공부 경험으로 유튜브 영상 만들기');layout.addWidget(self.intent)
         self.items=QListWidget();self.items.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection);self.items.itemSelectionChanged.connect(self.detail);layout.addWidget(self.items)
         self.preview=QTextEdit();self.preview.setReadOnly(True);layout.addWidget(self.preview)
@@ -57,7 +63,7 @@ class Window(QMainWindow):
         row=QHBoxLayout();layout.addLayout(row)
         for title,action in [('현재 원본 열기',self.open_source),('PARA 연결·수정',self.link),('초안 수정·확정',self.confirm),('선택 자료 내보내기',self.export)]:
             button=QPushButton(title);button.clicked.connect(action);row.addWidget(button);self.buttons.append(button)
-        self.refresh()
+        self.refresh_spaces()
         self.statusBar().showMessage('시험 폴더부터 사용하세요. 수집은 폴더 동의 후 실행됩니다.')
         QTimer.singleShot(0,self.resume_pending)
 
@@ -75,7 +81,7 @@ class Window(QMainWindow):
         for b in self.buttons:b.setEnabled(True)
         self.answer_row.setEnabled(True)
         self.statusBar().showMessage(message)
-        self.refresh()
+        self.refresh_spaces()
     def startup(self):
         self.capture('startup')
     def auto_consent(self):
@@ -177,10 +183,20 @@ class Window(QMainWindow):
             self.project_name.setText(self.proposal['name'])
             self.project_rule.setText(self.proposal['criterion'])
         self.items.clear()
+        space_id=self.spaces.currentData()
+        if space_id:
+            space=self.lib.db.execute('SELECT grouping_criterion FROM para_space WHERE id=?',(space_id,)).fetchone()
+            linked={row[0] for row in self.lib.db.execute('SELECT record_id FROM para_link WHERE para_space_id=? AND state IN (\'confirmed\',\'proposed\')',(space_id,))}
+            self.space_info.setText('묶는 기준 · '+space[0]+'  |  연결된 기록 '+str(len(linked))+'건' if space else '')
+        else:
+            linked=None
+            self.space_info.clear()
         groups = {label: [] for label in ('내 답변 필요', '초안 검토 가능', '처리 대기', '처리 실패', '확정됨')}
         states = dict(self.lib.db.execute('SELECT record_id,state FROM pc_pending'))
         questions = dict(self.lib.db.execute("SELECT record_id,question FROM context_question WHERE state='open' ORDER BY rowid"))
         for record in self.lib.search(self.query.text()):
+            if linked is not None and record['id'] not in linked:
+                continue
             rid = record['id']
             label = {'awaiting_context': '내 답변 필요', 'ready': '초안 검토 가능',
                      'failed': '처리 실패'}.get(states.get(rid), '처리 대기')
@@ -203,6 +219,17 @@ class Window(QMainWindow):
                 item = QListWidgetItem(title)
                 item.setData(256, rid)
                 self.items.addItem(item)
+    def refresh_spaces(self):
+        selected=self.spaces.currentData()
+        self.spaces.blockSignals(True)
+        self.spaces.clear()
+        self.spaces.addItem('전체 기록',None)
+        for space in self.lib.db.execute('SELECT id,kind,name FROM para_space ORDER BY kind,name'):
+            self.spaces.addItem(space['kind']+' · '+space['name'],space['id'])
+        index=self.spaces.findData(selected)
+        self.spaces.setCurrentIndex(max(index,0))
+        self.spaces.blockSignals(False)
+        self.refresh()
     def detail(self):
         ids=self.selected()
         self.answer_input.clear()
@@ -225,7 +252,9 @@ class Window(QMainWindow):
         if not ok:return
         criterion,ok=QInputDialog.getText(self,'묶는 기준','목표 또는 이 자료를 함께 묶는 이유')
         if ok:
-            try:self.lib.project(name,criterion,kind)
+            try:
+                self.lib.project(name,criterion,kind)
+                self.refresh_spaces()
             except ValueError as exc:QMessageBox.warning(self,'입력 확인',str(exc))
     def create_suggestion(self):
         try:
@@ -233,7 +262,7 @@ class Window(QMainWindow):
         except ValueError as exc:
             QMessageBox.warning(self,'추천 확인',str(exc))
             return
-        self.refresh()
+        self.refresh_spaces()
         self.statusBar().showMessage('Project를 만들고 근거 기록을 연결했습니다.')
     def link(self):
         if not self.selected():return
