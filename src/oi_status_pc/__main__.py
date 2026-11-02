@@ -1,4 +1,7 @@
 import sys
+import json
+from PySide6.QtWidgets import QLabel
+from .project_suggestions import suggest, candidates, accept
 from pathlib import Path
 from PySide6.QtCore import QThread, Signal, QUrl, QTimer, Qt
 from PySide6.QtGui import QDesktopServices
@@ -100,7 +103,7 @@ class Window(QMainWindow):
         self.statusBar().showMessage('Codex 자동 처리 켜짐' if enabled else 'Codex 자동 처리 꺼짐')
         if enabled:self.resume_pending()
     def resume_pending(self):
-        if self.lib.db.execute("SELECT 1 FROM pc_pending WHERE state IN ('pending','baseline') LIMIT 1").fetchone() and self.auto_consent():
+        if (self.lib.db.execute("SELECT 1 FROM pc_pending WHERE state IN ('pending','baseline') LIMIT 1").fetchone() or len(candidates(self.lib))>=2) and self.auto_consent():
             self.run_task(process_pending)
     def capture(self,trigger):
         auto=self.auto_consent()
@@ -149,6 +152,30 @@ class Window(QMainWindow):
             try:self.lib.add_source(folder,True)
             except Exception as exc:QMessageBox.warning(self,'등록 실패',str(exc))
     def refresh(self):
+        if not hasattr(self,'project_card'):
+            self.project_card=QWidget()
+            box=QVBoxLayout(self.project_card)
+            self.project_reason=QLabel()
+            self.project_reason.setWordWrap(True)
+            self.project_name=QLineEdit()
+            self.project_rule=QLineEdit()
+            self.project_name.setAccessibleName('추천 Project 이름')
+            self.project_rule.setAccessibleName('묶는 기준')
+            create=QPushButton('Project 만들고 기록 연결')
+            create.clicked.connect(self.create_suggestion)
+            for widget in (self.project_reason,self.project_name,self.project_rule,create):
+                box.addWidget(widget)
+            self.centralWidget().layout().insertWidget(1,self.project_card)
+        cached=self.lib.db.execute("SELECT value FROM pc_setting WHERE key='project_suggestion'").fetchone()
+        self.proposal=json.loads(cached[0])['proposal'] if cached else {}
+        ids=self.proposal.get('ids',[])
+        titles={r['id']:r['title'] for r in candidates(self.lib)} if ids else {}
+        visible=bool(ids) and set(ids).issubset(titles)
+        self.project_card.setVisible(visible)
+        if visible:
+            self.project_reason.setText('추천 Project · '+self.proposal['reason']+'\n연결할 기록 · '+', '.join(titles[rid] for rid in ids))
+            self.project_name.setText(self.proposal['name'])
+            self.project_rule.setText(self.proposal['criterion'])
         self.items.clear()
         groups = {label: [] for label in ('내 답변 필요', '초안 검토 가능', '처리 대기', '처리 실패', '확정됨')}
         states = dict(self.lib.db.execute('SELECT record_id,state FROM pc_pending'))
@@ -200,6 +227,14 @@ class Window(QMainWindow):
         if ok:
             try:self.lib.project(name,criterion,kind)
             except ValueError as exc:QMessageBox.warning(self,'입력 확인',str(exc))
+    def create_suggestion(self):
+        try:
+            accept(self.lib,self.proposal,self.project_name.text(),self.project_rule.text())
+        except ValueError as exc:
+            QMessageBox.warning(self,'추천 확인',str(exc))
+            return
+        self.refresh()
+        self.statusBar().showMessage('Project를 만들고 근거 기록을 연결했습니다.')
     def link(self):
         if not self.selected():return
         spaces=self.lib.db.execute('SELECT * FROM para_space').fetchall()
