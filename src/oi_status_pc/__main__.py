@@ -1,6 +1,7 @@
 import sys
 import json
 from PySide6.QtWidgets import QLabel
+from PySide6.QtWidgets import QDialog, QTreeWidget, QTreeWidgetItem, QSplitter
 from .project_suggestions import suggest, candidates, accept, suggest_links, accept_links
 from pathlib import Path
 from PySide6.QtCore import QThread, Signal, QUrl, QTimer, Qt
@@ -38,6 +39,9 @@ class Window(QMainWindow):
         row=QHBoxLayout(); layout.addLayout(row)
         for title,action in [('수집 폴더 동의',self.add_source),('지금 기록',lambda:self.capture('manual')),('시작 시 정리',self.startup),('대기 기록 재처리',self.draft),('자동 처리 설정',self.toggle_auto),('PARA 공간 만들기',self.project)]:
             button=QPushButton(title);button.clicked.connect(action);row.addWidget(button);self.buttons.append(button)
+        history=QPushButton('파일 변화 이력')
+        history.clicked.connect(self.show_history)
+        layout.addWidget(history)
         self.purpose=QComboBox();self.purpose.addItems(['과거 기록 찾기','중단한 일 이어 하기','새 결과물에 활용하기']);layout.addWidget(self.purpose)
         self.query=QLineEdit();self.query.setPlaceholderText('찾을 주제 또는 Project 이름');self.query.textChanged.connect(self.refresh);layout.addWidget(self.query)
         self.spaces=QComboBox()
@@ -69,6 +73,62 @@ class Window(QMainWindow):
 
     def selected(self):
         return [item.data(256) for item in self.items.selectedItems()]
+    def show_history(self):
+        from datetime import datetime
+        from .mcp_server import CapturedLibrary
+        reader = CapturedLibrary(self.lib.home)
+        dialog = QDialog(self)
+        dialog.setWindowTitle('파일 변화 이력 · 전체 Library')
+        dialog.resize(960,650)
+        layout = QVBoxLayout(dialog)
+        split = QSplitter(Qt.Orientation.Vertical)
+        layout.addWidget(split)
+        tree = QTreeWidget()
+        tree.setHeaderLabels(['캡처 시점 / 파일', '변화 요약'])
+        split.addWidget(tree)
+        details = QTextEdit()
+        details.setReadOnly(True)
+        split.addWidget(details)
+        groups = {}
+        rows = self.lib.db.execute("""
+            SELECT c.commit_oid,c.started_at,g.repo_path,e.kind,r.id,r.title,r.body
+            FROM git_capture c JOIN git_capture_event g ON g.git_capture_id=c.id
+            JOIN activity_event e ON e.id=g.activity_event_id
+            JOIN record_evidence v ON v.activity_event_id=e.id
+            JOIN record r ON r.id=v.record_id
+            ORDER BY c.started_at DESC,g.repo_path
+        """)
+        for commit,stamp,path,kind,rid,title,body in rows:
+            if commit not in groups:
+                when = datetime.fromisoformat(stamp).astimezone().strftime('%m-%d %H:%M:%S')
+                groups[commit] = QTreeWidgetItem(tree,['● '+when,commit[:8]])
+            label = {'manual':'최초 관찰','created':'새 파일','changed':'수정'}.get(kind,kind)
+            item = QTreeWidgetItem(groups[commit],[Path(path).name,label+' · '+title])
+            item.setToolTip(0,path)
+            item.setData(0,Qt.ItemDataRole.UserRole,(rid,body,label))
+        def display(current,previous):
+            data = current.data(0,Qt.ItemDataRole.UserRole) if current else None
+            if not data:
+                details.setPlainText('파일을 선택하면 해당 버전의 변경 내용을 볼 수 있어요.')
+                return
+            rid,body,label = data
+            try:
+                change = reader.change(rid)
+                lines = [line for line in change['diff'].splitlines() if line.startswith(('+','-')) and not line.startswith(('+++','---'))]
+                excerpt = '\n'.join(lines[:60]) or '줄 단위 비교를 제공하지 않는 파일입니다.'
+                if len(lines)>60 or change['truncated']:
+                    excerpt += '\n… 일부만 표시'
+                details.setPlainText(label+' · '+change['file_name']+'\n'+body+'\n\n저장된 버전의 변경 줄 (+ 추가 / − 삭제)\n'+excerpt)
+            except Exception as exc:
+                details.setPlainText('변경 내용을 불러올 수 없습니다. '+str(exc))
+        tree.currentItemChanged.connect(display)
+        tree.expandAll()
+        tree.resizeColumnToContents(0)
+        if tree.topLevelItemCount():
+            tree.setCurrentItem(tree.topLevelItem(0).child(0))
+        else:
+            details.setPlainText('아직 캡처한 파일이 없습니다.')
+        dialog.exec()
     def run_task(self,action):
         if self.worker and self.worker.isRunning():return
         for b in self.buttons:b.setEnabled(False)
