@@ -120,6 +120,7 @@ def process_pending(lib, batch_size=3, generate_fn=None, retry_failed=False):
             return f'{completed}개 초안 완료, {len(batch)}개 처리 실패: {exc}'
         completed += len(batch)
     if generate_fn is generate:
-        from .project_suggestions import suggest
+        from .project_suggestions import suggest, suggest_links
+        suggest_links(lib)
         suggest(lib)
     return f'{completed}개 초안 처리 완료' if completed else '새로 처리할 기록이 없습니다.'

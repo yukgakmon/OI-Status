@@ -1,7 +1,7 @@
 import sys
 import json
 from PySide6.QtWidgets import QLabel
-from .project_suggestions import suggest, candidates, accept
+from .project_suggestions import suggest, candidates, accept, suggest_links, accept_links
 from pathlib import Path
 from PySide6.QtCore import QThread, Signal, QUrl, QTimer, Qt
 from PySide6.QtGui import QDesktopServices
@@ -109,7 +109,7 @@ class Window(QMainWindow):
         self.statusBar().showMessage('Codex 자동 처리 켜짐' if enabled else 'Codex 자동 처리 꺼짐')
         if enabled:self.resume_pending()
     def resume_pending(self):
-        if (self.lib.db.execute("SELECT 1 FROM pc_pending WHERE state IN ('pending','baseline') LIMIT 1").fetchone() or len(candidates(self.lib))>=2) and self.auto_consent():
+        if (self.lib.db.execute("SELECT 1 FROM pc_pending WHERE state IN ('pending','baseline') LIMIT 1").fetchone() or len(candidates(self.lib))>=1) and self.auto_consent():
             self.run_task(process_pending)
     def capture(self,trigger):
         auto=self.auto_consent()
@@ -182,6 +182,22 @@ class Window(QMainWindow):
             self.project_reason.setText('추천 Project · '+self.proposal['reason']+'\n연결할 기록 · '+', '.join(titles[rid] for rid in ids))
             self.project_name.setText(self.proposal['name'])
             self.project_rule.setText(self.proposal['criterion'])
+        if not hasattr(self,'link_card'):
+            self.link_card=QWidget()
+            box=QVBoxLayout(self.link_card)
+            self.link_reason=QLabel()
+            self.link_reason.setWordWrap(True)
+            button=QPushButton('추천 기록을 Project에 연결')
+            button.clicked.connect(self.create_links)
+            box.addWidget(self.link_reason)
+            box.addWidget(button)
+            self.centralWidget().layout().insertWidget(2,self.link_card)
+        cached_links=self.lib.db.execute("SELECT value FROM pc_setting WHERE key='project_link_suggestion'").fetchone()
+        self.matches=json.loads(cached_links[0])['matches'] if cached_links else []
+        self.link_card.setVisible(bool(self.matches))
+        if self.matches:
+            names={r['id']:r['title'] for r in candidates(self.lib)}
+            self.link_reason.setText('기존 Project에 연결할 후보\n'+'\n'.join(names.get(m['record_id'],'기록 변경됨')+' · '+m['reason'] for m in self.matches))
         self.items.clear()
         space_id=self.spaces.currentData()
         if space_id:
@@ -264,6 +280,16 @@ class Window(QMainWindow):
             return
         self.refresh_spaces()
         self.statusBar().showMessage('Project를 만들고 근거 기록을 연결했습니다.')
+        if self.auto_consent():
+            self.run_task(suggest_links)
+    def create_links(self):
+        try:
+            accept_links(self.lib,self.matches)
+        except Exception as exc:
+            QMessageBox.warning(self,'연결 확인',str(exc))
+            return
+        self.refresh_spaces()
+        self.statusBar().showMessage('추천 기록을 Project에 연결했습니다.')
     def link(self):
         if not self.selected():return
         spaces=self.lib.db.execute('SELECT * FROM para_space').fetchall()
