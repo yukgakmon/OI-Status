@@ -393,7 +393,14 @@ class Window(QMainWindow):
         groups = {label: [] for label in ('내 답변 필요', '초안 검토 가능', '처리 대기', '처리 실패', '확정됨')}
         states = dict(self.lib.db.execute('SELECT record_id,state FROM pc_pending'))
         questions = dict(self.lib.db.execute("SELECT record_id,question FROM context_question WHERE state='open' ORDER BY rowid"))
-        contexts=dict(self.lib.db.execute("SELECT l.record_id, group_concat(p.name,' · ') FROM para_link l JOIN para_space p ON p.id=l.para_space_id WHERE l.state='confirmed' GROUP BY l.record_id"))
+        contexts = {}
+        if mode == 0:
+            for rid, name, state in self.lib.db.execute("""
+                SELECT l.record_id, p.name, l.state FROM para_link l
+                JOIN para_space p ON p.id=l.para_space_id
+                WHERE l.state IN ('confirmed','proposed') ORDER BY p.name
+            """):
+                contexts.setdefault(rid, []).append((name, state))
         topics=dict(self.lib.db.execute('SELECT record_id,name FROM pc_topic'))
         for record in self.lib.search(self.query.text() if mode==1 else ""):
             if mode==0 and record['id'] not in questions and datetime.fromisoformat(record['created_at']).astimezone().date()!=datetime.now().date():
@@ -408,9 +415,17 @@ class Window(QMainWindow):
             title = record['title']
             if label == '내 답변 필요' and rid in questions:
                 title += '\n    ' + questions[rid]
-            if mode==0 and rid not in questions:
-                label=contexts.get(rid,'아직 연결되지 않은 변화')
-                if rid in topics:label+=' › '+topics[rid]
+            if mode == 0 and rid not in questions:
+                for name, state in contexts.get(rid, []):
+                    badge = '연결됨' if state == 'confirmed' else '연결 제안'
+                    topic = topics.get(rid)
+                    line = f'    [{badge}] {title}'
+                    if topic:
+                        line += f'\n        소주제 · {topic}'
+                    groups.setdefault(name, []).append((rid, line))
+                if rid in contexts:
+                    continue
+                label = '아직 연결되지 않은 변화'
             groups.setdefault(label,[]).append((rid, title))
         for label, records in groups.items():
             if not records:
