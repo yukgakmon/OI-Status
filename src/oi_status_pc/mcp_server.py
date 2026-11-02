@@ -8,6 +8,7 @@ from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP, Image
 import pypdfium2 as pdfium
+from PIL import Image as PILImage
 
 
 class CapturedLibrary:
@@ -96,6 +97,19 @@ class CapturedLibrary:
         finally:
             document.close()
 
+    def image(self, record_id):
+        source, data = self.data(record_id)
+        if Path(source['path']).suffix.lower() not in {'.png', '.jpg', '.jpeg'}:
+            raise ValueError('현재 이미지 조회는 PNG·JPEG 기록만 지원합니다.')
+        with PILImage.open(io.BytesIO(data)) as original:
+            if original.width * original.height > 40_000_000:
+                raise ValueError('이미지가 너무 큽니다. 원본은 보존됩니다.')
+            original.thumbnail((1800, 1800))
+            with original.convert('RGB') as image:
+                output = io.BytesIO()
+                image.save(output, format='PNG')
+                return output.getvalue()
+
 
 def build_server(home):
     library = CapturedLibrary(home)
@@ -112,6 +126,11 @@ def build_server(home):
     async def get_file_change(record_id: str) -> dict:
         """Read the Git change for an existing record; binary diff is not semantic evidence."""
         return library.change(record_id)
+
+    @server.tool()
+    async def get_image(record_id: str) -> Image:
+        """Return a captured PNG or JPEG version as a bounded PNG image."""
+        return Image(data=library.image(record_id), format='png')
 
     @server.tool()
     async def get_pdf_info(record_id: str) -> dict:

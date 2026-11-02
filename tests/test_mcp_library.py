@@ -1,4 +1,5 @@
 import base64
+import io
 import os
 import sys
 import tempfile
@@ -6,6 +7,7 @@ import unittest
 from pathlib import Path
 
 import pypdfium2 as pdfium
+from PIL import Image as PILImage
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from oi_status_pc.core import Library
@@ -48,7 +50,21 @@ class McpLibraryTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(PermissionError):
             self.reader.pdf_page(self.rid)
 
+    def test_image_reads_committed_version(self):
+        image_path = self.source / 'diagram.png'
+        PILImage.new('RGB', (80, 60), 'red').save(image_path)
+        self.library.capture()
+        row = self.library.db.execute("SELECT record_id FROM pc_pending WHERE state='pending' ORDER BY rowid DESC LIMIT 1").fetchone()
+        image_id = row[0]
+        PILImage.new('RGB', (80, 60), 'green').save(image_path)
+        with PILImage.open(io.BytesIO(self.reader.image(image_id))) as captured:
+            self.assertEqual(captured.getpixel((20, 20)), (255, 0, 0))
+
     async def test_stdio_image_protocol(self):
+        image_path = self.source / 'diagram.png'
+        PILImage.new('RGB', (80, 60), 'blue').save(image_path)
+        self.library.capture()
+        image_id = self.library.db.execute("SELECT record_id FROM pc_pending WHERE state='pending' ORDER BY rowid DESC LIMIT 1").fetchone()[0]
         params = StdioServerParameters(command=sys.executable,
             args=['-m', 'oi_status_pc.mcp_server', '--library', str(self.home)],
             env={**os.environ, 'PYTHONPATH': str(Path(__file__).resolve().parents[1] / 'src')})
@@ -62,5 +78,8 @@ class McpLibraryTest(unittest.IsolatedAsyncioTestCase):
                 image = next(c for c in result.content if c.type == 'image')
                 self.assertEqual(image.mimeType, 'image/png')
                 self.assertTrue(base64.b64decode(image.data).startswith(b'\x89PNG'))
+                visual = await session.call_tool('get_image', {'record_id': image_id})
+                self.assertFalse(visual.isError)
+                self.assertTrue(any(c.type == 'image' for c in visual.content))
                 error = await session.call_tool('get_pdf_page', {'record_id': 'unknown'})
                 self.assertTrue(error.isError)
