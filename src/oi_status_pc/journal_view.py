@@ -1,7 +1,8 @@
 """Project journal shown before the individual evidence records."""
 import re
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QAbstractItemView, QListWidget, QListWidgetItem, QFrame, QHBoxLayout, QLabel, QPushButton,
+from PySide6.QtGui import QColor,QPen
+from PySide6.QtWidgets import (QAbstractItemView, QListWidget, QListWidgetItem, QTreeWidget, QTreeWidgetItem, QFrame, QHBoxLayout, QLabel, QPushButton,
                                QScrollArea, QVBoxLayout, QWidget)
 
 
@@ -10,6 +11,19 @@ def label(text):
     result.setTextFormat(Qt.TextFormat.PlainText)
     result.setWordWrap(True)
     return result
+
+
+class HistoryTree(QTreeWidget):
+    def drawRow(self,painter,option,index):
+        super().drawRow(painter,option,index)
+        painter.save()
+        rect=option.rect
+        painter.setPen(QPen(QColor('#73a99a'),2))
+        painter.drawLine(4,rect.top(),4,rect.bottom()+1)
+        if not index.parent().isValid():
+            painter.setBrush(QColor('#226953'))
+            painter.drawEllipse(1,rect.center().y()-3,6,6)
+        painter.restore()
 
 
 class JournalOverview(QScrollArea):
@@ -55,30 +69,11 @@ class JournalOverview(QScrollArea):
             if len(sentences)>1:
                 box.addWidget(label('이전에  ·  '+sentences[-1]))
             box.addWidget(label('최근  ·  '+sentences[0] if sentences else '수집한 기록의 내용을 확인할 수 있어요.'))
-            timeline=QListWidget()
-            timeline.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-            timeline.setWordWrap(True)
-            for rid in ids:
-                item=QListWidgetItem(times[rid][1]+'   '+bodies[rid] if times else bodies[rid])
-                item.setData(Qt.ItemDataRole.UserRole,rid)
-                timeline.addItem(item)
-            timeline.itemDoubleClicked.connect(lambda item:self.open_records([item.data(Qt.ItemDataRole.UserRole)]))
-            section=QWidget()
-            detail=QVBoxLayout(section)
-            detail.addWidget(label('작업을 두 번 누르면 파일 변화를 볼 수 있어요.'))
-            detail.addWidget(timeline)
-            when=QPushButton('선택한 작업의 활동 날짜 입력')
-            when.clicked.connect(lambda checked=False,t=timeline:self.set_date(t.currentItem().data(Qt.ItemDataRole.UserRole)) if t.currentItem() else None)
-            detail.addWidget(when)
-            if mode==2:
-                save=QPushButton('선택한 작업으로 일지 쓰기')
-                save.setEnabled(False)
-                timeline.itemSelectionChanged.connect(lambda t=timeline,b=save:b.setEnabled(bool(t.selectedItems())))
-                save.clicked.connect(lambda checked=False,t=timeline,n=name:self.compose(n,[i.data(Qt.ItemDataRole.UserRole) for i in t.selectedItems()]))
-                detail.addWidget(save)
-            box.addWidget(section)
-            section.hide()
-            heading.toggled.connect(section.setVisible)
+            heading.setText(name+'   ›')
+            heading.setCheckable(False)
+            heading.clicked.connect(lambda checked=False,n=name,items=tuple(ids):
+                self.project_timeline(n,items,bodies,times,mode,
+                    lambda:self.render(groups,bodies,questions,proposals,times,mode)))
             row = QHBoxLayout()
             box.addLayout(row)
             self.action(row, f'변화 {len(ids)}건 보기', ids)
@@ -96,6 +91,61 @@ class JournalOverview(QScrollArea):
         if not any(groups.values()):
             layout.addWidget(label('아직 표시할 변화가 없어요. 동의한 폴더에 자료가 쌓이면 이곳에서 볼 수 있어요.'))
         layout.addStretch()
+        self.setWidget(page)
+
+    def project_timeline(self,name,ids,bodies,times,mode,back):
+        page=QWidget()
+        layout=QVBoxLayout(page)
+        previous=QPushButton('‹ 최근 작업 · 프로젝트 목록')
+        previous.clicked.connect(back)
+        layout.addWidget(previous)
+        layout.addWidget(label(name+'  /  작업 타임라인'))
+        tree=HistoryTree()
+        tree.setHeaderLabels(['저장 시점과 작업','변화'])
+        tree.setColumnWidth(0,300)
+        tree.setAlternatingRowColors(True)
+        tree.setUniformRowHeights(True)
+        tree.setIndentation(22)
+        tree.setStyleSheet("QTreeWidget::item {height:28px;} QTreeWidget::item:selected {background:#d4ece5;color:#183f35;}")
+        layout.addWidget(tree,1)
+        batches={}
+        role=Qt.ItemDataRole.UserRole
+        for rid in ids:
+            capture,stamp=times[rid]
+            if capture not in batches:
+                node=QTreeWidgetItem(tree,['●  '+stamp,''])
+                node.setForeground(0,Qt.GlobalColor.darkCyan)
+                batches[capture]=node
+            node=batches[capture]
+            description=bodies[rid].strip()
+            child=QTreeWidgetItem(node,[self.file_names.get(rid,'작업'),description.splitlines()[0] if description else '수집한 변화'])
+            child.setToolTip(1,description)
+            child.setData(0,role,rid)
+            if mode==2:
+                node.setFlags(node.flags() | Qt.ItemFlag.ItemIsAutoTristate | Qt.ItemFlag.ItemIsUserCheckable)
+                child.setCheckState(0,Qt.CheckState.Unchecked)
+            node.setText(1,f'{node.childCount()}건 · '+node.child(0).text(1))
+        if batches:next(iter(batches.values())).setExpanded(True)
+        tree.itemDoubleClicked.connect(lambda item,col:self.open_records([item.data(0,role)]) if item.parent() else None)
+        layout.addWidget(label('저장 시점을 펼치고 작업을 두 번 누르면 파일 변화를 볼 수 있어요.'))
+        date_button=QPushButton('작업 날짜 입력')
+        date_button.setEnabled(False)
+        tree.currentItemChanged.connect(lambda item,old:date_button.setEnabled(bool(item and item.parent())))
+        date_button.clicked.connect(lambda:self.set_date(tree.currentItem().data(0,role)))
+        layout.addWidget(date_button)
+        if mode==2:
+            save=QPushButton()
+            def selected():
+                return [node.child(i).data(0,role) for node in batches.values()
+                        for i in range(node.childCount()) if node.child(i).checkState(0)==Qt.CheckState.Checked]
+            def update():
+                count=len(selected())
+                save.setText(f'선택한 작업 {count}건으로 일지 쓰기')
+                save.setEnabled(bool(count))
+            tree.itemChanged.connect(update)
+            save.clicked.connect(lambda:self.compose(name,selected()))
+            update()
+            layout.addWidget(save)
         self.setWidget(page)
 
     def action(self, layout, title, ids):

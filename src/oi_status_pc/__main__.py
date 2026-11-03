@@ -1,6 +1,6 @@
 import sys
 from datetime import datetime, timedelta, timezone
-from .journal_view import JournalOverview
+from .journal_view import HistoryTree, JournalOverview
 from .navigation import ParaGraph, setup_library
 import json
 import subprocess
@@ -271,8 +271,8 @@ class Window(QMainWindow):
             self.reuse_button.setVisible(mode==1)
             self.download_button.setVisible(mode==1)
             self.folder_button.setVisible(mode==1)
-        self.note_date.setVisible(mode==0)
-        self.journal.setVisible(mode==0)
+        self.note_date.setVisible(mode==0 and self.grouping.currentIndex()!=2)
+        self.journal.setVisible(mode==0 and self.grouping.currentIndex()!=2)
         self.accept_button.setVisible(mode==0)
         self.change_link_button.setVisible(mode==0)
         self.update_accept_button()
@@ -324,7 +324,9 @@ class Window(QMainWindow):
         layout = QVBoxLayout(dialog)
         split = QSplitter(Qt.Orientation.Vertical)
         layout.addWidget(split)
-        tree = QTreeWidget()
+        tree = HistoryTree()
+        tree.setAlternatingRowColors(True)
+        tree.setColumnWidth(0,320)
         tree.setHeaderLabels(['캡처 시점 / 파일', '변화 요약'])
         split.addWidget(tree)
         details = QTextEdit()
@@ -564,12 +566,14 @@ class Window(QMainWindow):
                 used.update(json.loads(row[0]))
         dates=dict(self.lib.db.execute("SELECT key,value FROM pc_setting WHERE key LIKE 'activity_day:%'"))
         self.journal_times={}
+        self.overview.file_names={}
         for capture in selected:
             stamp=datetime.fromisoformat(capture['started_at']).astimezone(timezone(timedelta(hours=9)))
-            rows=self.lib.db.execute("""SELECT re.record_id FROM record_evidence re
+            rows=self.lib.db.execute("""SELECT re.record_id,ge.repo_path FROM record_evidence re
                 JOIN git_capture_event ge ON ge.activity_event_id=re.activity_event_id WHERE ge.git_capture_id=?""",(capture['id'],))
             for row in rows:
                 if row[0] in used:continue
+                self.overview.file_names[row[0]]=Path(row[1]).name
                 day=dates.get('activity_day:'+row[0])
                 day_label=(stamp-timedelta(hours=5)).strftime('%m/%d')
                 caption=('활동 '+day if day else '일지 '+day_label)+' · 수집 '+stamp.strftime('%m/%d %H:%M')
@@ -642,7 +646,7 @@ class Window(QMainWindow):
             """):
                 contexts.setdefault(rid, []).append((name, state))
         topics=dict(self.lib.db.execute('SELECT record_id,name FROM pc_topic'))
-        self.period.setVisible(mode==0)
+        self.period.setVisible(mode==0 and self.grouping.currentIndex()!=2)
         self.grouping.setVisible(mode==0)
         period_ids=self.capture_period() if mode==0 else set()
         bodies={}
@@ -688,8 +692,8 @@ class Window(QMainWindow):
         self.journal_detail=False
         self.back_button.hide()
         self.overview.setVisible(mode==0)
-        self.note_date.setVisible(mode==0)
-        self.journal.setVisible(mode==0)
+        self.note_date.setVisible(mode==0 and self.grouping.currentIndex()!=2)
+        self.journal.setVisible(mode==0 and self.grouping.currentIndex()!=2)
         self.items.setVisible(mode==1)
         self.tabs.setVisible(mode==1)
         self.change_link_button.hide()
