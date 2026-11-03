@@ -58,7 +58,9 @@ class Window(QMainWindow):
         layout.addWidget(login)
         settings=self.menuBar().addMenu('설정 및 수집')
         for control in [*self.buttons,login]:
-            settings.addAction(control.text(),control.click)
+            action=settings.addAction(control.text(),control.click)
+            if control.text()=='대기 기록 재처리':
+                action.setShortcut('Ctrl+Shift+J')
             control.hide()
         settings.addAction('활동 폴더 추천', self.recommend_source)
         history=QPushButton('파일 변화 이력')
