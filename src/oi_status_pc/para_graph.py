@@ -5,13 +5,29 @@ from math import cos, sin, tau, ceil, sqrt
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, QUrl
-from PySide6.QtGui import QColor, QPen, QPainter, QDesktopServices
+from PySide6.QtGui import QColor, QPen, QPainter, QDesktopServices, QPixmap
 from PySide6.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QLabel, QPushButton,
     QGraphicsScene, QGraphicsView, QGraphicsEllipseItem, QGraphicsItem, QListWidget,
-    QListWidgetItem, QSplitter, QMessageBox)
+    QListWidgetItem, QSplitter, QMessageBox,QDialog,QTextBrowser)
 
 
 class Canvas(QGraphicsView):
+    def node_at(self,event):
+        item=self.itemAt(event.position().toPoint())
+        while item and item.data(0) is None:item=item.parentItem()
+        return tuple(item.data(0)) if item else None
+
+    def mouseMoveEvent(self,event):
+        key=self.node_at(event)
+        if key and not event.buttons():self.hover_node(key)
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self,event):
+        key=self.node_at(event)
+        super().mouseReleaseEvent(event)
+        if key and key[0]=='record' and event.button()==Qt.MouseButton.LeftButton:
+            self.preview_record(key)
+
     def wheelEvent(self,event):
         factor=1.2 if event.angleDelta().y()>0 else 1/1.2
         if .035 < self.transform().m11()*factor < 5:
@@ -36,6 +52,9 @@ class ParaGraph(QWidget):
         layout.addWidget(split)
         self.scene=QGraphicsScene(self)
         self.view=Canvas(self.scene)
+        self.view.setMouseTracking(True)
+        self.view.hover_node=self.reveal
+        self.view.preview_record=self.preview_record
         self.view.setRenderHint(QPainter.RenderHint.Antialiasing)
         self.view.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
         self.view.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
@@ -59,7 +78,7 @@ class ParaGraph(QWidget):
         box.addWidget(self.open_file)
         split.addWidget(side)
         split.setSizes([850,260])
-        layout.addWidget(QLabel('휠 확대·축소   ·   빈 공간을 끌어 이동   ·   점선은 연결 제안'))
+        layout.addWidget(QLabel('프로젝트에 마우스를 올려 소주제 보기   ·   파일 클릭으로 원본 보기   ·   휠 확대·축소'))
         self.scene.selectionChanged.connect(self.selection_changed)
 
     def reload(self):
@@ -92,6 +111,7 @@ class ParaGraph(QWidget):
                 edge(parent,key,'소주제',state=='proposed');parent=key
             edge(parent,('record',rid),reason,state=='proposed')
         hierarchy={k:list(v) for k,v in children.items()}
+        self.hierarchy=hierarchy
         for a,b,reason,state in self.lib.db.execute("SELECT from_record_id,to_record_id,reason,state FROM record_relation WHERE state IN ('confirmed','proposed')"):
             edge(('record',a),('record',b),reason or '관련 기록',state=='proposed')
         self.names=names;self.neighbors=defaultdict(dict)
@@ -113,6 +133,7 @@ class ParaGraph(QWidget):
                     place(child,cursor,cursor+span,depth+1);cursor+=span
             place(root,-tau/2,tau/2,0)
         missing=[k for k in names if k not in positions]
+        self.base_nodes=set(roots)|{k for k in names if k[0]=='space'}|set(missing)
         columns=max(1,ceil(sqrt(len(missing))))
         y=max(y for x,y in positions.values())+120
         for i,k in enumerate(missing):positions[k]=(200+i%columns*175,y+i//columns*75)
@@ -153,6 +174,9 @@ class ParaGraph(QWidget):
         for item in [*self.nodes.values(),*self.lines.values()]:
             item.show();item.setOpacity(1)
         self.selected_key=None
+        self.local_keys=None
+        self.branch=set()
+        self.reveal(None)
         self.heading.setText('노드를 선택하세요')
         self.local.setEnabled(False);self.links.clear();self.open_file.hide();self.fit()
 
@@ -162,6 +186,7 @@ class ParaGraph(QWidget):
 
     def select(self,k,center=False):
         k=tuple(k)
+        self.local_keys=None
         if self.pending_label:self.pending_label.show()
         self.selected_key=k
         near=self.neighbors[k]
@@ -175,9 +200,54 @@ class ParaGraph(QWidget):
         for other,reason in near.items():
             row=QListWidgetItem(self.names[other]+'\n'+reason);row.setData(256,other);self.links.addItem(row)
         if center:self.view.centerOn(self.nodes[k])
+        self.reveal(k)
+
+    def reveal(self,k):
+        branch=self.branch
+        if k and k[0] in ('kind','space'):
+            branch={k,*self.hierarchy.get(k,())}
+        elif k and k[0]=='topic':
+            parent=('space',k[1])
+            branch={parent,*self.hierarchy.get(parent,()),*self.hierarchy.get(k,())}
+        elif k and k[0]=='record' and k not in branch:
+            branch={k,*self.neighbors[k]}
+        self.branch=branch
+        visible=self.local_keys if self.local_keys is not None else self.base_nodes|branch
+        for key,item in self.nodes.items():
+            item.setVisible(key in visible)
+            item.childItems()[0].setVisible(key[0] in ('kind','space') or key in branch or key==k or self.local_keys is not None)
+        for (a,b),line in self.lines.items():line.setVisible(a in visible and b in visible)
+
+    def preview_record(self,k):
+        path=Path(self.lib.source(k[1])['path'])
+        if not path.is_file():
+            QMessageBox.information(self,'원본 파일','현재 원본 위치에서 파일을 찾을 수 없어요.');return
+        dialog=QDialog(self)
+        dialog.setWindowTitle('현재 원본 · '+path.name)
+        dialog.resize(850,620)
+        layout=QVBoxLayout(dialog)
+        if path.suffix.lower() in ('.png','.jpg','.jpeg','.webp','.bmp'):
+            picture=QLabel()
+            picture.setPixmap(QPixmap(str(path)).scaled(810,540,Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation))
+            layout.addWidget(picture)
+        elif path.suffix.lower() in ('.md','.txt','.py','.js','.json','.csv','.html','.css','.ts','.sql'):
+            text=QTextBrowser()
+            try:
+                with path.open(encoding='utf-8-sig',errors='replace') as stream:content=stream.read(200001)
+                text.setPlainText(content[:200000]+('\n… 미리보기 일부' if len(content)>200000 else ''))
+            except OSError as exc:text.setPlainText(str(exc))
+            layout.addWidget(text)
+        else:
+            layout.addWidget(QLabel('기본 프로그램에서 확인할 수 있는 파일입니다.'))
+        open_button=QPushButton('기본 프로그램에서 원본 열기')
+        open_button.clicked.connect(lambda:QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))))
+        layout.addWidget(open_button)
+        dialog.exec()
 
     def focus_local(self):
         k=self.selected_key
+        self.local_keys={k,*self.neighbors[k]}
+        self.reveal(k)
         if self.pending_label:self.pending_label.hide()
         rect=self.nodes[k].sceneBoundingRect()
         for key,item in self.nodes.items():
