@@ -17,6 +17,7 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QPushButton,QLineEdit,QListWidget,QListWidgetItem,QTextEdit,QFileDialog,QMessageBox,QInputDialog,QComboBox,QAbstractItemView)
 from .codex_drafts import process_pending
 from .core import Library
+from .folder_recommendations import recommend_folders
 
 class Task(QThread):
     result=Signal(str)
@@ -59,6 +60,7 @@ class Window(QMainWindow):
         for control in [*self.buttons,login]:
             settings.addAction(control.text(),control.click)
             control.hide()
+        settings.addAction('활동 폴더 추천', self.recommend_source)
         history=QPushButton('파일 변화 이력')
         history.clicked.connect(self.show_history)
         settings.addAction('파일 변화 이력',history.click)
@@ -423,6 +425,37 @@ class Window(QMainWindow):
         if folder and QMessageBox.question(self,'폴더 접근 동의',folder+'\n하위 폴더의 파일을 읽고 개인 저장소에 복사합니다.\n설치·임시 파일, .git, node_modules는 제외합니다.\nCodex 자동 처리를 켜면 캡처한 파일 내용과 이미지가 Codex로 전달됩니다.\n동의하시겠습니까?')==QMessageBox.StandardButton.Yes:
             try:self.lib.add_source(folder,True)
             except Exception as exc:QMessageBox.warning(self,'등록 실패',str(exc))
+    def recommend_source(self):
+        parent=QFileDialog.getExistingDirectory(self,'활동이 많은 폴더를 살펴볼 범위 선택')
+        if not parent:return
+        if QMessageBox.question(self,'폴더 살펴보기',
+            parent+'\n이 범위의 파일 이름·수정 시각·크기만 확인해 최근 활동이 많은 하위 폴더를 추천합니다. 파일 내용은 읽지 않습니다. 진행할까요?') != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            found, inspected, limited=recommend_folders(parent)
+        except (OSError,ValueError) as exc:
+            QMessageBox.warning(self,'폴더 추천',str(exc));return
+        if not found:
+            QMessageBox.information(self,'폴더 추천','최근 수정된 일반 파일이 있는 하위 폴더를 찾지 못했습니다.');return
+        labels=[f'{path.name} · 최근 파일 {count}개 · 활동일 {days}일' for path,count,days in found]
+        choice,ok=QInputDialog.getItem(self,'활동 폴더 추천',
+            f'최근 30일 수정 시각을 기준으로 {inspected}개 파일을 살펴봤습니다.'+
+            (' 탐색 한도에 도달해 일부만 확인했습니다.' if limited else '')+
+            '\n추천 폴더를 선택하세요. 실제 변화 이력은 수집 후에 확인됩니다.',labels,0,False)
+        if not ok:return
+        path=found[labels.index(choice)][0]
+        covered=any(path.is_relative_to(Path(row[0]).resolve()) for row in
+                    self.lib.db.execute('SELECT location FROM source_root WHERE enabled=1'))
+        if covered:
+            QMessageBox.information(self,'이미 수집 중',str(path)+'\n이 폴더는 이미 동의한 상위 폴더에 포함돼 있습니다.');return
+        if QMessageBox.question(self,'수집 폴더 동의',str(path)+
+            '\n하위 파일의 내용을 읽고 개인 Library에 보관합니다. Codex 자동 처리를 켜면 캡처 내용이 Codex로 전달됩니다. 등록할까요?') != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self.lib.add_source(path,consent=True)
+            QMessageBox.information(self,'폴더 등록',str(path)+'\n다음 수집부터 확인합니다.')
+        except (OSError,ValueError) as exc:
+            QMessageBox.warning(self,'등록 실패',str(exc))
     def capture_period(self):
         captures=self.lib.db.execute("SELECT id,started_at FROM git_capture WHERE state='committed' ORDER BY started_at DESC,rowid DESC").fetchall()
         chosen=self.period.currentData()
