@@ -567,6 +567,7 @@ class Window(QMainWindow):
         dates=dict(self.lib.db.execute("SELECT key,value FROM pc_setting WHERE key LIKE 'activity_day:%'"))
         self.journal_times={}
         self.overview.file_names={}
+        self.overview.file_paths={}
         for capture in selected:
             stamp=datetime.fromisoformat(capture['started_at']).astimezone(timezone(timedelta(hours=9)))
             rows=self.lib.db.execute("""SELECT re.record_id,ge.repo_path FROM record_evidence re
@@ -574,6 +575,7 @@ class Window(QMainWindow):
             for row in rows:
                 if row[0] in used:continue
                 self.overview.file_names[row[0]]=Path(row[1]).name
+                self.overview.file_paths[row[0]]=row[1]
                 day=dates.get('activity_day:'+row[0])
                 day_label=(stamp-timedelta(hours=5)).strftime('%m/%d')
                 caption=('활동 '+day if day else '일지 '+day_label)+' · 수집 '+stamp.strftime('%m/%d %H:%M')
@@ -646,6 +648,7 @@ class Window(QMainWindow):
             """):
                 contexts.setdefault(rid, []).append((name, state))
         topics=dict(self.lib.db.execute('SELECT record_id,name FROM pc_topic'))
+        self.overview.topics=topics
         self.period.setVisible(mode==0 and self.grouping.currentIndex()!=2)
         self.grouping.setVisible(mode==0)
         period_ids=self.capture_period() if mode==0 else set()

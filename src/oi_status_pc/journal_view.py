@@ -33,7 +33,7 @@ class JournalOverview(QScrollArea):
         self.setWidgetResizable(True)
         self.setFrameShape(QFrame.Shape.NoFrame)
 
-    def render(self, groups, bodies, questions, proposals, times=None, mode=0):
+    def render(self, groups, bodies, questions, proposals, times=None, mode=0, limit=4):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(18, 10, 18, 10)
@@ -46,9 +46,10 @@ class JournalOverview(QScrollArea):
             write=QPushButton('모인 작업으로 하루 일지 쓰기')
             write.clicked.connect(lambda:self.compose('하루 일지',list(bodies)))
             layout.addWidget(write)
-        for name, records in groups.items():
-            if not records or name == '내 답변 필요':
-                continue
+        rank={rid:i for i,rid in enumerate(bodies)}
+        projects=sorted(((name,records) for name,records in groups.items() if records and name!='내 답변 필요'),
+                        key=lambda pair:min(rank[rid] for rid,_ in pair[1]))
+        for name, records in projects[:limit]:
             card = QFrame()
             card.setFrameShape(QFrame.Shape.StyledPanel)
             box = QVBoxLayout(card)
@@ -60,20 +61,25 @@ class JournalOverview(QScrollArea):
             heading.setFont(font)
             box.addWidget(heading)
             ids = list(dict.fromkeys(rid for rid, _ in records))
-            sentences = []
+            by_topic={}
             for rid in ids:
-                body = bodies[rid].strip()
-                sentence = re.split(r'(?<=[.!?。])\s+|\n', body, maxsplit=1)[0]
-                if sentence and sentence not in sentences:
-                    sentences.append(sentence)
-            if len(sentences)>1:
-                box.addWidget(label('이전에  ·  '+sentences[-1]))
-            box.addWidget(label('최근  ·  '+sentences[0] if sentences else '수집한 기록의 내용을 확인할 수 있어요.'))
+                key=('topic',self.topics[rid]) if self.topics.get(rid) else ('file',self.file_paths[rid])
+                by_topic.setdefault(key,[]).append(rid)
+            for (kind,key),evidence in list(by_topic.items())[:2]:
+                latest=evidence[0]
+                sentence=re.split(r'(?<=[.!?。])\s+|\n',bodies[latest].strip(),maxsplit=1)[0]
+                title=key if kind=='topic' else self.file_names[latest]
+                summary=QPushButton(title+'  ·  '+(sentence[:100]+'…' if len(sentence)>100 else sentence))
+                summary.setToolTip(sentence+'\n관련 변화 보기')
+                summary.clicked.connect(lambda checked=False,items=tuple(evidence):self.open_records(items))
+                box.addWidget(summary)
+            if len(by_topic)>2:
+                box.addWidget(label(f'프로젝트 타임라인에 다른 변화 {len(by_topic)-2}개'))
             heading.setText(name+'   ›')
             heading.setCheckable(False)
             heading.clicked.connect(lambda checked=False,n=name,items=tuple(ids):
                 self.project_timeline(n,items,bodies,times,mode,
-                    lambda:self.render(groups,bodies,questions,proposals,times,mode)))
+                    lambda:self.render(groups,bodies,questions,proposals,times,mode,limit)))
             row = QHBoxLayout()
             box.addLayout(row)
             self.action(row, f'변화 {len(ids)}건 보기', ids)
@@ -82,12 +88,19 @@ class JournalOverview(QScrollArea):
                 self.action(row, f'연결 제안 {len(suggested)}건 검토', suggested)
             row.addStretch()
             layout.addWidget(card)
-        for rid, title in groups.get('내 답변 필요', []):
+        if len(projects)>limit:
+            more=QPushButton(f'이전 작업 더 보기 · 남은 묶음 {len(projects)-limit}개')
+            more.clicked.connect(lambda:self.render(groups,bodies,questions,proposals,times,mode,limit+4))
+            layout.addWidget(more)
+        waiting=groups.get('내 답변 필요', [])
+        for rid, title in waiting[:1]:
             box = QVBoxLayout()
             layout.addLayout(box)
             box.addWidget(label('Supporter · '+title.split('\n')[0]))
             box.addWidget(label(questions[rid]))
             self.action(box, '변화를 보고 답하기', [rid])
+            if len(waiting)>1:
+                self.action(box,f'질문 전체 {len(waiting)}건 보기',[key for key,_ in waiting])
         if not any(groups.values()):
             layout.addWidget(label('아직 표시할 변화가 없어요. 동의한 폴더에 자료가 쌓이면 이곳에서 볼 수 있어요.'))
         layout.addStretch()
