@@ -47,9 +47,14 @@ class MarkdownEditor(QWidget):
         self.preview=LocalBrowser()
         self.preview.setAccessibleName('실시간 미리보기')
         self.preview.setOpenLinks(False)
+        self._syncing_scroll=False
         panes.addWidget(self.edit,1)
         panes.addWidget(self.preview,1)
         self.edit.textChanged.connect(self.update_preview)
+        self.edit.verticalScrollBar().valueChanged.connect(
+            lambda value:self.sync_scroll(self.edit,self.preview,value))
+        self.preview.verticalScrollBar().valueChanged.connect(
+            lambda value:self.sync_scroll(self.preview,self.edit,value))
         self.edit.setPlainText(source)
         for text,key,callback in [('굵게','Ctrl+B',self.bold),('소제목','Ctrl+Alt+2',lambda:self.prefix('## ')),('목록','Ctrl+Shift+L',lambda:self.prefix('- '))]:
             button=QPushButton(text)
@@ -64,7 +69,24 @@ class MarkdownEditor(QWidget):
         bar.addWidget(QLabel('실시간 미리보기'))
 
     def update_preview(self):
-        self.preview.setMarkdown(self.edit.toPlainText())
+        self._syncing_scroll=True
+        try:
+            self.preview.setMarkdown(self.edit.toPlainText())
+        finally:
+            self._syncing_scroll=False
+        self.sync_scroll(self.edit,self.preview,self.edit.verticalScrollBar().value())
+
+    def sync_scroll(self,source,target,value):
+        if self._syncing_scroll:return
+        from_bar=source.verticalScrollBar()
+        to_bar=target.verticalScrollBar()
+        span=from_bar.maximum()-from_bar.minimum()
+        fraction=(value-from_bar.minimum())/span if span>0 else 0
+        next_value=to_bar.minimum()+round(fraction*(to_bar.maximum()-to_bar.minimum()))
+        if to_bar.value()==next_value:return
+        self._syncing_scroll=True
+        try:to_bar.setValue(next_value)
+        finally:self._syncing_scroll=False
 
     def bold(self):
         c=self.edit.textCursor()
