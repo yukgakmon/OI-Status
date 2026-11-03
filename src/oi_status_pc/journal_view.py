@@ -1,5 +1,4 @@
 """Project journal shown before the individual evidence records."""
-import re
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor,QPen
 from PySide6.QtWidgets import (QAbstractItemView, QListWidget, QListWidgetItem, QTreeWidget, QTreeWidgetItem, QFrame, QHBoxLayout, QLabel, QPushButton,
@@ -83,20 +82,15 @@ class JournalOverview(QScrollArea):
             box.addWidget(heading)
             ids = list(dict.fromkeys(rid for rid, _ in records))
             if initial is None:initial=(name,ids)
-            by_topic={}
+            by_file={}
             for rid in ids:
-                key=('topic',self.topics[rid]) if self.topics.get(rid) else ('file',self.file_paths[rid])
-                by_topic.setdefault(key,[]).append(rid)
-            for (kind,key),evidence in list(by_topic.items())[:2]:
-                latest=evidence[0]
-                sentence=re.split(r'(?<=[.!?。])\s+|\n',bodies[latest].strip(),maxsplit=1)[0]
-                title=key if kind=='topic' else self.file_names[latest]
-                summary=QPushButton(title+'  ·  '+(sentence[:100]+'…' if len(sentence)>100 else sentence))
-                summary.setToolTip(sentence+'\n관련 변화 보기')
-                summary.clicked.connect(lambda checked=False,items=tuple(evidence):self.open_records(items))
-                box.addWidget(summary)
-            if len(by_topic)>2:
-                box.addWidget(label(f'프로젝트 타임라인에 다른 변화 {len(by_topic)-2}개'))
+                by_file.setdefault(self.file_paths[rid],[]).append(rid)
+            for evidence in list(by_file.values())[:2]:
+                button=QPushButton(self.file_names[evidence[0]])
+                button.clicked.connect(lambda checked=False,items=tuple(evidence):self.open_records(items))
+                box.addWidget(button)
+            if len(by_file)>2:
+                box.addWidget(label(f'다른 파일 {len(by_file)-2}개'))
             heading.setText(name+'   ›')
             heading.setCheckable(False)
             heading.clicked.connect(lambda checked=False,n=name,items=tuple(ids):
