@@ -32,6 +32,7 @@ class Canvas(QGraphicsView):
         factor=1.2 if event.angleDelta().y()>0 else 1/1.2
         if .035 < self.transform().m11()*factor < 5:
             self.scale(factor,factor)
+            self.hover_node(self.node_at(event))
         event.accept()
 
 
@@ -163,6 +164,7 @@ class ParaGraph(QWidget):
                                   y+motion[k][1]+.025*(anchors[k][1]-y))
         self.scene.blockSignals(True)
         self.scene.clear();self.nodes={};self.lines={}
+        self.label_state=None
         self.pending_label=None
         if missing:
             caption=self.scene.addSimpleText('PARA 연결 대기 · '+str(len(missing))+'건')
@@ -194,6 +196,7 @@ class ParaGraph(QWidget):
         self.view.fitInView(rect,Qt.AspectRatioMode.KeepAspectRatio)
 
     def reset(self):
+        self.label_state=None
         self.scene.clearSelection()
         if self.pending_label:self.pending_label.show()
         for item in [*self.nodes.values(),*self.lines.values()]:
@@ -210,6 +213,7 @@ class ParaGraph(QWidget):
         if selected:self.select(tuple(selected[0].data(0)))
 
     def select(self,k,center=False):
+        self.label_state=None
         k=tuple(k)
         self.local_keys=None
         if self.pending_label:self.pending_label.show()
@@ -231,10 +235,35 @@ class ParaGraph(QWidget):
         k=k or self.selected_key
         branch={k,*self.neighbors[k]} if k else set()
         visible=self.local_keys
+        state=(k,frozenset(visible) if visible is not None else None,self.view.transform().m11())
+        if self.label_state==state:return
+        self.label_state=state
+        candidates=[]
+        occupied=[]
+        if self.pending_label and visible is None:
+            occupied.append(self.pending_label.sceneBoundingRect())
         for key,item in self.nodes.items():
             item.setVisible(visible is None or key in visible)
             item.setOpacity(1 if not k or key in branch else .42)
-            item.childItems()[0].setVisible(key[0] in ('kind','space') or key in branch)
+            item.childItems()[0].hide()
+            if item.isVisible():
+                occupied.append(item.sceneBoundingRect())
+                if key[0] in ('kind','space') or key in branch:
+                    candidates.append(key)
+        gap=max(3,3/self.view.transform().m11())
+        for key in sorted(candidates,key=lambda key:(key!=k,key not in branch,key[0]!='space')):
+            dot=self.nodes[key]
+            caption=dot.childItems()[0]
+            bounds=caption.boundingRect()
+            w,h=bounds.width(),bounds.height()
+            r=dot.rect().width()/2+gap+1
+            for x,y in ((-w/2,r),(-w/2,-r-h),(r,-h/2),(-r-w,-h/2),(r,r),(-r-w,r),(r,-r-h),(-r-w,-r-h)):
+                rect=bounds.translated(dot.x()+x,dot.y()+y).adjusted(-gap,-gap,gap,gap)
+                if any(rect.intersects(other) for other in occupied):continue
+                caption.setPos(x,y)
+                caption.show()
+                occupied.append(rect)
+                break
         for pair,line in self.lines.items():
             line.setVisible(visible is None or all(endpoint in visible for endpoint in pair))
             active=k in pair
