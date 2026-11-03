@@ -65,10 +65,12 @@ class Window(QMainWindow):
         history.clicked.connect(self.show_history)
         settings.addAction('파일 변화 이력',history.click)
         history.hide()
-        self.period=QComboBox()
+        self.period=QListWidget()
+        self.period.setMaximumHeight(112)
+        self.period.setStyleSheet("QListWidget {border:0;} QListWidget::item {padding:5px 10px;} QListWidget::item:selected {background:#d5eee6;color:#173e36;}")
         self.period.setAccessibleName('수집 기록 선택')
         layout.addWidget(self.period)
-        self.period.currentIndexChanged.connect(self.refresh)
+        self.period.currentRowChanged.connect(self.refresh)
         self.overview=JournalOverview(self.open_journal_records)
         layout.addWidget(self.overview,1)
         self.back_button=QPushButton('‹ 작업 일지로 돌아가기')
@@ -85,19 +87,20 @@ class Window(QMainWindow):
         layout.addWidget(self.space_info)
         self.intent=QLineEdit();self.intent.setPlaceholderText('활용 목적: 예) 토익 공부 경험으로 유튜브 영상 만들기');layout.addWidget(self.intent)
         self.items=QListWidget();self.items.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection);self.items.itemSelectionChanged.connect(self.detail);layout.addWidget(self.items)
-        self.tabs=QTabWidget()
+        self.tabs=QSplitter(Qt.Orientation.Horizontal)
         layout.addWidget(self.tabs)
         self.preview=QTextEdit();self.preview.setReadOnly(True)
-        self.tabs.addTab(self.preview,'기록 설명')
+        self.tabs.addWidget(self.preview)
         panel=QWidget()
         evidence_layout=QVBoxLayout(panel)
         self.versions=QComboBox()
         self.evidence=QTextBrowser()
+        evidence_layout.addWidget(QLabel('파일 변화  ·  비교할 버전'))
         evidence_layout.addWidget(self.versions)
         evidence_layout.addWidget(self.evidence)
-        self.tabs.addTab(panel,'이 파일의 변화')
+        self.tabs.addWidget(panel)
+        self.tabs.setSizes([350,580])
         self.versions.currentIndexChanged.connect(self.display_version)
-        self.tabs.currentChanged.connect(self.display_version)
         self.question_label=QLabel()
         self.question_label.setWordWrap(True)
         layout.addWidget(self.question_label)
@@ -457,8 +460,9 @@ class Window(QMainWindow):
         except (OSError,ValueError) as exc:
             QMessageBox.warning(self,'등록 실패',str(exc))
     def capture_period(self):
-        captures=self.lib.db.execute("SELECT id,started_at FROM git_capture WHERE state='committed' ORDER BY started_at DESC,rowid DESC").fetchall()
-        chosen=self.period.currentData()
+        captures=self.lib.db.execute("SELECT id,started_at,trigger_kind FROM git_capture WHERE state='committed' ORDER BY started_at DESC,rowid DESC").fetchall()
+        current=self.period.currentItem()
+        chosen=current.data(256) if current else None
         self.period.blockSignals(True)
         self.period.clear()
         for i,row in enumerate(captures):
@@ -468,9 +472,13 @@ class Window(QMainWindow):
                 caption=f'{start} → {end}'
             else:
                 caption='최초 수집 · '+end
-            self.period.addItem(('최근 · ' if i==0 else '')+caption,row['id'] if i else None)
-        index=max(0,self.period.findData(chosen)) if chosen else 0
-        self.period.setCurrentIndex(index)
+            trigger='직접 저장' if row['trigger_kind']=='manual' else '시작 시 수집'
+            item=QListWidgetItem('●   '+end+'    '+trigger)
+            item.setToolTip(caption)
+            item.setData(256,row['id'] if i else None)
+            self.period.addItem(item)
+        index=next((i for i,row in enumerate(captures) if row['id']==chosen),0)
+        self.period.setCurrentRow(index)
         self.period.blockSignals(False)
         if not captures:return set()
         return {r[0] for r in self.lib.db.execute("""SELECT re.record_id FROM record_evidence re
@@ -638,17 +646,20 @@ class Window(QMainWindow):
         self.versions.blockSignals(False)
         question=next((q['question'] for q in questions if q['state']=='open'),'')
         self.question_label.setText(question if len(ids)==1 else '')
-        if question and self.tabs.currentIndex()!=1:
-            self.tabs.setCurrentIndex(1)
-        else:
-            self.display_version()
+        self.display_version()
         self.answer_row.setVisible(len(ids)==1 and any(q['state']=='open' for q in questions))
         error=self.lib.db.execute('SELECT state,error FROM pc_pending WHERE record_id=?',(rid,)).fetchone()
         version_label='파일 기준 버전 · 처음 관찰' if s['file_baseline'] else '수정 버전'
-        self.preview.setPlainText(version_label+'\n'+r['body']+'\n\n'+('사용자 확정' if r['state']=='confirmed' else 'AI 초안 · 확인 필요')+'\n원래 위치: '+s['path']+'\n근거 커밋: '+s.get('commit','대기')+'\n'+ '\n'.join(' / '.join(x) for x in links)+'\n'+ '\n'.join(' / '.join(x) for x in questions)+'\n처리 상태: '+str(tuple(error)))
+        spaces='<br>'.join(escape(x['name'])+' · '+('연결 제안' if x['state']=='proposed' else '연결됨')+
+            (' — '+escape(x['reason']) if x['reason'] else '') for x in links if x['state']!='rejected')
+        version_label+=' · '+('사용자 확정' if r['state']=='confirmed' else '초안')
+        self.preview.setHtml('<small>선택한 기록 · '+version_label+'</small><h3>'+escape(r['title'])+'</h3><p>'+
+            escape(r['body']).replace('\n','<br>')+'</p><p>'+spaces+'</p><hr><small>원래 위치<br>'+
+            escape(s['path'])+'<br>근거 커밋<br>'+escape(s.get('commit','대기'))+'</small>'+
+            ('<p>'+escape(error['error'])+'</p>' if error and error['error'] else ''))
     def display_version(self,*args):
         rid=self.versions.currentData()
-        if not rid or self.tabs.currentIndex()!=1:
+        if not rid:
             return
         from .mcp_server import CapturedLibrary
         reader=CapturedLibrary(self.lib.home)
