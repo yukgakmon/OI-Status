@@ -483,6 +483,7 @@ class Window(QMainWindow):
         chosen=current.data(256) if current else None
         self.period.blockSignals(True)
         self.period.clear()
+        self.period.addItem('작업 일지  ·  최근 저장 5회 모아 보기')
         for i,row in enumerate(captures):
             end=datetime.fromisoformat(row['started_at']).astimezone().strftime('%Y-%m-%d %H:%M:%S')
             if i+1<len(captures):
@@ -493,14 +494,20 @@ class Window(QMainWindow):
             trigger='직접 저장' if row['trigger_kind']=='manual' else '시작 시 수집'
             item=QListWidgetItem('●   '+end+'    '+trigger)
             item.setToolTip(caption)
-            item.setData(256,row['id'] if i else None)
+            item.setData(256,row['id'])
             self.period.addItem(item)
-        index=next((i for i,row in enumerate(captures) if row['id']==chosen),0)
+        index=next((i+1 for i,row in enumerate(captures) if row['id']==chosen),0)
         self.period.setCurrentRow(index)
         self.period.blockSignals(False)
-        if not captures:return set()
-        return {r[0] for r in self.lib.db.execute("""SELECT re.record_id FROM record_evidence re
-            JOIN git_capture_event ge ON ge.activity_event_id=re.activity_event_id WHERE ge.git_capture_id=?""",(captures[index]['id'],))}
+        selected=captures[index-1:index] if index else captures[:5]
+        self.journal_times={}
+        for capture in selected:
+            stamp=datetime.fromisoformat(capture['started_at']).astimezone()
+            rows=self.lib.db.execute("""SELECT re.record_id FROM record_evidence re
+                JOIN git_capture_event ge ON ge.activity_event_id=re.activity_event_id WHERE ge.git_capture_id=?""",(capture['id'],))
+            for row in rows:
+                self.journal_times[row[0]]=(capture['id'],stamp.strftime('%m월 %d일 %H:%M'))
+        return set(self.journal_times)
 
     def refresh(self):
         if not hasattr(self,'project_card'):
@@ -621,7 +628,7 @@ class Window(QMainWindow):
         self.accept_button.hide()
         if mode==0:
             proposed={(rid,name) for rid,links in contexts.items() for name,state in links if state=='proposed'}
-            self.overview.render(groups,bodies,questions,proposed)
+            self.overview.render(groups,bodies,questions,proposed,self.journal_times if self.period.currentRow()==0 else None)
         self.project_card.setVisible(visible and mode==1)
         self.link_card.setVisible(bool(self.matches) and mode==1)
         self.update_accept_button()
