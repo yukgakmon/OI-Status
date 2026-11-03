@@ -172,6 +172,24 @@ class Window(QMainWindow):
         layout.addWidget(self.journal)
         self.graph=ParaGraph(self.lib,self)
         layout.addWidget(self.graph,1)
+        self.desk=QSplitter(Qt.Orientation.Horizontal)
+        layout.insertWidget(layout.indexOf(self.graph),self.desk,1)
+        self.desk.addWidget(self.overview)
+        self.timeline_panel=QWidget()
+        self.overview.timeline_layout=QVBoxLayout(self.timeline_panel)
+        self.desk.addWidget(self.timeline_panel)
+        self.inspector=QWidget()
+        inspection=QVBoxLayout(self.inspector)
+        for part in (self.back_button,self.items,self.tabs,self.question_label,self.answer_row,self.accept_button,self.change_link_button):
+            inspection.addWidget(part,1 if part is self.tabs else 0)
+        self.desk.addWidget(self.inspector)
+        self.desk.setSizes([280,510,420])
+        self.desk.setStretchFactor(1,2)
+        self.resize(1280,800)
+        self.overview.close_detail=self.close_recent_detail
+        self.back_button.setText('파일 상세 닫기')
+        self.back_button.clicked.disconnect()
+        self.back_button.clicked.connect(self.close_recent_detail)
         self.navigation.currentChanged.connect(self.switch_view)
         self.switch_view()
         self.reuse_button=QPushButton('선택 자료로 Project 시작')
@@ -241,11 +259,15 @@ class Window(QMainWindow):
         except OSError as exc:
             QMessageBox.warning(self,name,str(exc))
 
+    def close_recent_detail(self):
+        self.inspector.hide()
+        self.journal_detail=False
+
     def open_journal_records(self, ids):
         self.journal_detail=True
-        self.overview.hide()
+        self.inspector.show()
         self.back_button.show()
-        self.items.show()
+        self.items.setVisible(len(ids)>1)
         self.tabs.show()
         self.journal.hide()
         self.note_date.hide()
@@ -265,6 +287,10 @@ class Window(QMainWindow):
     def switch_view(self,*args):
         self.journal_detail=False
         mode=self.navigation.currentIndex()
+        self.desk.setVisible(mode!=2)
+        self.timeline_panel.setVisible(mode==0)
+        self.inspector.setVisible(mode==1)
+        self.tabs.setOrientation(Qt.Orientation.Vertical if mode==0 else Qt.Orientation.Horizontal)
         for widget in (self.purpose,self.query,self.intent,self.spaces,self.space_info):
             widget.setVisible(mode==1)
         if hasattr(self,'reuse_button'):
@@ -696,6 +722,7 @@ class Window(QMainWindow):
                 self.items.addItem(item)
         self.journal_detail=False
         self.back_button.hide()
+        self.inspector.setVisible(mode==1)
         self.overview.setVisible(mode==0)
         self.note_date.setVisible(mode==0 and self.grouping.currentIndex()!=2)
         self.journal.setVisible(mode==0 and self.grouping.currentIndex()!=2)
@@ -804,9 +831,14 @@ class Window(QMainWindow):
                     for line in diff.splitlines():
                         if line.startswith('@@'):
                             in_hunk=True
+                            location=line.split('@@')[1].strip().split()[-1].lstrip('+').split(',')[0]
+                            rendered.append('<b style="color:#536d67">변경 구간 · 새 버전 '+escape(location)+'행 부근</b>')
+                            continue
+                        if line.startswith('\\ No newline'):
+                            continue
                         if in_hunk:
-                            color = '#167345' if line.startswith('+') else '#a93932' if line.startswith('-') else 'inherit'
-                            rendered.append(f'<span style="color:{color}">{escape(line)}</span>')
+                            style='color:#165337;background-color:#dcf4e4' if line.startswith('+') else 'color:#87392f;background-color:#fce7e2' if line.startswith('-') else 'color:#53615c'
+                            rendered.append(f'<span style="{style}">{escape(line)}</span>')
                     self.evidence.setHtml('변경 줄 (+ 추가 / − 삭제)<pre>'+'\n'.join(rendered)+'</pre>'+('긴 변경 내역의 일부를 표시합니다.' if change['truncated'] else ''))
         except Exception as exc:
             self.evidence.setPlainText('저장된 버전을 표시할 수 없습니다. '+str(exc))
