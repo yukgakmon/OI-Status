@@ -61,39 +61,4 @@ def setup_library():
         return str(location)
 
 
-class ParaGraph(QGraphicsView):
-    def __init__(self, lib, parent):
-        super().__init__(parent)
-        self.lib = lib
-        self.setScene(QGraphicsScene(self))
-        self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
-
-    def reload(self):
-        scene = self.scene()
-        scene.clear()
-        y = 0
-        for kind in ('Project','Area','Recource','Archive'):
-            scene.addText('Resource' if kind=='Recource' else kind).setPos(0,y)
-            y += 34
-            for space in self.lib.db.execute('SELECT id,name FROM para_space WHERE kind=? ORDER BY name',(kind,)):
-                start = y
-                scene.addText(space['name']).setPos(30,start)
-                rows = self.lib.db.execute("""SELECT r.title,l.reason,l.state,t.name AS topic FROM para_link l JOIN record r
-                    ON r.id=l.record_id LEFT JOIN pc_topic t ON t.record_id=r.id WHERE l.para_space_id=? AND l.state!='rejected' ORDER BY t.name,r.title""",(space['id'],))
-                topics = {}
-                for row in rows:
-                    pen = QPen(QColor('#708090'))
-                    if row['state']=='proposed':
-                        pen.setStyle(Qt.PenStyle.DashLine)
-                    topic=row['topic']
-                    if topic and topic not in topics:
-                        topics[topic]=y+14
-                        scene.addText(topic).setPos(285,y)
-                        scene.addLine(235,start+14,280,y+14,pen)
-                    scene.addLine(510 if topic else 235, topics.get(topic,start+14),565,y+14,pen)
-                    node = scene.addText(row['title'])
-                    node.setPos(565,y)
-                    node.setToolTip(row['reason'])
-                    y += 32
-                y = max(y,start+32)+12
-        self.setSceneRect(scene.itemsBoundingRect())
+from .para_graph import ParaGraph

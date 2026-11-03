@@ -1,0 +1,192 @@
+"""Interactive Library graph. Layout anchors never imply a stored relationship."""
+from collections import defaultdict
+from functools import lru_cache
+from math import cos, sin, tau, ceil, sqrt
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtGui import QColor, QPen, QPainter, QDesktopServices
+from PySide6.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QLabel, QPushButton,
+    QGraphicsScene, QGraphicsView, QGraphicsEllipseItem, QGraphicsItem, QListWidget,
+    QListWidgetItem, QSplitter, QMessageBox)
+
+
+class Canvas(QGraphicsView):
+    def wheelEvent(self,event):
+        factor=1.2 if event.angleDelta().y()>0 else 1/1.2
+        if .035 < self.transform().m11()*factor < 5:
+            self.scale(factor,factor)
+        event.accept()
+
+
+class ParaGraph(QWidget):
+    def __init__(self,lib,parent):
+        super().__init__(parent)
+        self.lib=lib
+        self.selected_key=None
+        layout=QVBoxLayout(self)
+        bar=QHBoxLayout()
+        layout.addLayout(bar)
+        bar.addWidget(QLabel('Library   /   PARA 그래프'))
+        bar.addStretch()
+        reset=QPushButton('전체 보기')
+        reset.clicked.connect(self.reset)
+        bar.addWidget(reset)
+        split=QSplitter()
+        layout.addWidget(split)
+        self.scene=QGraphicsScene(self)
+        self.view=Canvas(self.scene)
+        self.view.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self.view.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
+        self.view.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
+        self.view.setBackgroundBrush(QColor('#f3f6f5'))
+        split.addWidget(self.view)
+        side=QWidget()
+        box=QVBoxLayout(side)
+        self.heading=QLabel()
+        self.heading.setTextFormat(Qt.TextFormat.PlainText)
+        self.heading.setWordWrap(True)
+        self.heading.setStyleSheet('font-size:17px;font-weight:bold;padding:8px')
+        box.addWidget(self.heading)
+        self.local=QPushButton('이 노드 주변만 보기')
+        self.local.clicked.connect(self.focus_local)
+        box.addWidget(self.local)
+        self.links=QListWidget()
+        self.links.itemClicked.connect(lambda item:self.select(item.data(256),True))
+        box.addWidget(self.links)
+        self.open_file=QPushButton('원본 파일 열기')
+        self.open_file.clicked.connect(self.open_original)
+        box.addWidget(self.open_file)
+        split.addWidget(side)
+        split.setSizes([850,260])
+        layout.addWidget(QLabel('휠 확대·축소   ·   빈 공간을 끌어 이동   ·   점선은 연결 제안'))
+        self.scene.selectionChanged.connect(self.selection_changed)
+
+    def reload(self):
+        previous=self.selected_key
+        names={}
+        colors={}
+        edges={}
+        children=defaultdict(list)
+        def node(key,title,color):
+            names[key]=title
+            colors[key]=color
+        def edge(a,b,reason,proposed=False):
+            if a==b:return
+            old=edges.get((a,b))
+            if not old or old[1]:edges[a,b]=(reason,proposed)
+            if b not in children[a]:children[a].append(b)
+        palette={'Project':'#197c69','Area':'#5c68b5','Recource':'#ae711c','Archive':'#78657d'}
+        roots=[]
+        for kind,color in palette.items():
+            key=('kind',kind);roots.append(key);node(key,'Resource' if kind=='Recource' else kind,color)
+        for sid,kind,name in self.lib.db.execute('SELECT id,kind,name FROM para_space ORDER BY name'):
+            key=('space',sid);node(key,name,palette[kind]);edge(('kind',kind),key,'PARA 소속')
+        for rid,title in self.lib.db.execute('SELECT id,title FROM record ORDER BY created_at'):
+            node(('record',rid),title,'#487783')
+        for sid,rid,state,reason,topic in self.lib.db.execute("""SELECT l.para_space_id,l.record_id,l.state,l.reason,t.name
+            FROM para_link l LEFT JOIN pc_topic t ON t.record_id=l.record_id WHERE l.state IN ('confirmed','proposed')"""):
+            parent=('space',sid)
+            if topic:
+                key=('topic',sid,topic);node(key,topic,'#82a391')
+                edge(parent,key,'소주제',state=='proposed');parent=key
+            edge(parent,('record',rid),reason,state=='proposed')
+        hierarchy={k:list(v) for k,v in children.items()}
+        for a,b,reason,state in self.lib.db.execute("SELECT from_record_id,to_record_id,reason,state FROM record_relation WHERE state IN ('confirmed','proposed')"):
+            edge(('record',a),('record',b),reason or '관련 기록',state=='proposed')
+        self.names=names;self.neighbors=defaultdict(dict)
+        positions={}
+        @lru_cache(None)
+        def weight(k):
+            return sum(weight(i) for i in hierarchy.get(k,[])) or 1
+        radii=[max(140,weight(root)*18) for root in roots]
+        for index,root in enumerate(roots):
+            radius=radii[index]
+            cx=0 if index%2==0 else max(radii[::2])+max(radii[1::2])+160
+            cy=0 if index<2 else max(radii[:2])+max(radii[2:])+120
+            def place(k,start,end,depth):
+                angle=(start+end)/2
+                positions.setdefault(k,(cx+cos(angle)*depth*radius/3,cy+sin(angle)*depth*radius/3))
+                cursor=start
+                for child in hierarchy.get(k,[]):
+                    span=(end-start)*weight(child)/weight(k)
+                    place(child,cursor,cursor+span,depth+1);cursor+=span
+            place(root,-tau/2,tau/2,0)
+        missing=[k for k in names if k not in positions]
+        columns=max(1,ceil(sqrt(len(missing))))
+        y=max(y for x,y in positions.values())+120
+        for i,k in enumerate(missing):positions[k]=(200+i%columns*175,y+i//columns*75)
+        self.scene.blockSignals(True)
+        self.scene.clear();self.nodes={};self.lines={}
+        self.pending_label=None
+        if missing:
+            caption=self.scene.addSimpleText('PARA 연결 대기 · '+str(len(missing))+'건')
+            caption.setPos(165,y-46)
+            self.pending_label=caption
+        for (a,b),(reason,proposed) in edges.items():
+            self.neighbors[a][b]=self.neighbors[b][a]=('제안 · ' if proposed else '')+reason
+            pen=QPen(QColor('#96aca5'),2)
+            if proposed:pen.setStyle(Qt.PenStyle.DashLine)
+            self.lines[a,b]=self.scene.addLine(*positions[a],*positions[b],pen)
+        for k,title in names.items():
+            radius=min(20,7+sqrt(len(self.neighbors[k]))*2)+(4 if k[0]=='kind' else 0)
+            dot=self.scene.addEllipse(-radius,-radius,2*radius,2*radius,QPen(QColor('white'),2),QColor(colors[k]))
+            dot.setPos(*positions[k]);dot.setZValue(1);dot.setToolTip(title)
+            dot.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable)
+            dot.setData(0,k);self.nodes[k]=dot
+            caption=self.scene.addSimpleText(title if len(title)<=19 else title[:18]+'…')
+            caption.setParentItem(dot);caption.setPos(-caption.boundingRect().width()/2,radius+2)
+            caption.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        self.scene.blockSignals(False)
+        self.reset()
+        if previous in names:self.select(previous)
+        QTimer.singleShot(0,self.fit)
+
+    def fit(self):
+        rect=self.scene.itemsBoundingRect().adjusted(-30,-30,30,30)
+        self.view.setSceneRect(rect)
+        self.view.fitInView(rect,Qt.AspectRatioMode.KeepAspectRatio)
+
+    def reset(self):
+        self.scene.clearSelection()
+        if self.pending_label:self.pending_label.show()
+        for item in [*self.nodes.values(),*self.lines.values()]:
+            item.show();item.setOpacity(1)
+        self.selected_key=None
+        self.heading.setText('노드를 선택하세요')
+        self.local.setEnabled(False);self.links.clear();self.open_file.hide();self.fit()
+
+    def selection_changed(self):
+        selected=self.scene.selectedItems()
+        if selected:self.select(tuple(selected[0].data(0)))
+
+    def select(self,k,center=False):
+        k=tuple(k)
+        if self.pending_label:self.pending_label.show()
+        self.selected_key=k
+        near=self.neighbors[k]
+        for key,item in self.nodes.items():
+            item.show();item.setOpacity(1 if key==k or key in near else .28)
+        for pair,line in self.lines.items():
+            line.show();line.setOpacity(1 if k in pair else .15)
+        self.heading.setText(self.names[k])
+        self.local.setEnabled(True);self.open_file.setVisible(k[0]=='record')
+        self.links.clear()
+        for other,reason in near.items():
+            row=QListWidgetItem(self.names[other]+'\n'+reason);row.setData(256,other);self.links.addItem(row)
+        if center:self.view.centerOn(self.nodes[k])
+
+    def focus_local(self):
+        k=self.selected_key
+        if self.pending_label:self.pending_label.hide()
+        rect=self.nodes[k].sceneBoundingRect()
+        for key,item in self.nodes.items():
+            item.setVisible(key==k or key in self.neighbors[k])
+            if item.isVisible():rect=rect.united(item.mapRectToScene(item.childrenBoundingRect().united(item.boundingRect())))
+        for pair,line in self.lines.items():line.setVisible(k in pair)
+        self.view.fitInView(rect.adjusted(-70,-70,70,70),Qt.AspectRatioMode.KeepAspectRatio)
+
+    def open_original(self):
+        path=Path(self.lib.source(self.selected_key[1])['path'])
+        if not path.is_file() or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+            QMessageBox.information(self,'원본 파일','현재 원본 위치에서 파일을 열 수 없어요.')
