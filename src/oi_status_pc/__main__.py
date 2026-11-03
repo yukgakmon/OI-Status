@@ -172,13 +172,13 @@ class Window(QMainWindow):
         self.note_date.setCalendarPopup(True)
         self.note_date.setDisplayFormat("yyyy-MM-dd '· 내 일지'")
         layout.addWidget(self.note_date)
-        self.journal=QTextEdit()
-        self.journal.setMaximumHeight(85)
-        self.journal.setPlaceholderText('오늘 떠오른 생각이나 메모를 자유롭게 남겨보세요.')
+        self.journal=MarkdownEditor('')
+        self.journal.setMaximumHeight(140)
+        self.journal.edit.setPlaceholderText('오늘 떠오른 생각이나 메모를 자유롭게 남겨보세요.')
         self.note_key='journal:'+day.isoformat()
         saved=self.lib.db.execute('SELECT value FROM pc_setting WHERE key=?',(self.note_key,)).fetchone()
-        self.journal.setPlainText(saved[0] if saved else '')
-        self.journal.textChanged.connect(self.save_note)
+        self.journal.edit.setPlainText(saved[0] if saved else '')
+        self.journal.edit.textChanged.connect(self.save_note)
         self.note_date.dateChanged.connect(self.load_note)
         layout.addWidget(self.journal)
         self.graph=ParaGraph(self.lib,self)
@@ -226,13 +226,14 @@ class Window(QMainWindow):
     def load_note(self, day):
         self.note_key='journal:'+day.toString('yyyy-MM-dd')
         row=self.lib.db.execute('SELECT value FROM pc_setting WHERE key=?',(self.note_key,)).fetchone()
-        self.journal.blockSignals(True)
-        self.journal.setPlainText(row[0] if row else '')
-        self.journal.blockSignals(False)
+        self.journal.edit.blockSignals(True)
+        self.journal.edit.setPlainText(row[0] if row else '')
+        self.journal.edit.blockSignals(False)
+        self.journal.update_preview()
 
     def save_note(self):
         with self.lib.db:
-            self.lib.db.execute('INSERT OR REPLACE INTO pc_setting VALUES (?,?)',(self.note_key,self.journal.toPlainText()))
+            self.lib.db.execute('INSERT OR REPLACE INTO pc_setting VALUES (?,?)',(self.note_key,self.journal.edit.toPlainText()))
 
     def nativeEvent(self,event_type,message):
         if sys.platform=='win32':
@@ -537,8 +538,8 @@ class Window(QMainWindow):
     def compose_entry(self,title,ids):
         if not ids:return
         draft='\n'.join('• '+self.journal_bodies[rid] for rid in ids)
-        if self.grouping.currentIndex()==1 and self.journal.toPlainText().strip():
-            draft+='\n\n'+self.journal.toPlainText().strip()
+        if self.grouping.currentIndex()==1 and self.journal.edit.toPlainText().strip():
+            draft+='\n\n'+self.journal.edit.toPlainText().strip()
         dialog=QDialog(self)
         dialog.setWindowTitle('작업 일지 작성')
         dialog.resize(940,590)
@@ -565,7 +566,7 @@ class Window(QMainWindow):
         name_field.textChanged.connect(lambda value:save.setEnabled(bool(value.strip())))
         if not dialog.exec():return
         name=name_field.text().strip()
-        body=body_field.edit.toMarkdown()
+        body=body_field.edit.toPlainText()
         day=self.note_date.date().toString('yyyy-MM-dd')
         with self.lib.db:
             self.lib.db.execute('INSERT INTO pc_journal_entry(day,mode,title,body,records) VALUES (?,?,?,?,?)',(day,self.grouping.currentText(),name,body,json.dumps(ids)))

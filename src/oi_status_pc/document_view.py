@@ -1,7 +1,7 @@
 """Local rich-text previews and a compact Markdown editor."""
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QFont,QTextCursor,QTextListFormat,QImage
-from PySide6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QPushButton,QTextEdit,QTextBrowser,QTabWidget,QDialog
+from PySide6.QtGui import QTextCursor,QImage,QShortcut,QKeySequence
+from PySide6.QtWidgets import QLabel,QWidget,QVBoxLayout,QHBoxLayout,QPushButton,QTextEdit,QTextBrowser,QTabWidget,QDialog
 
 
 class LocalBrowser(QTextBrowser):
@@ -38,37 +38,48 @@ class MarkdownEditor(QWidget):
         layout=QVBoxLayout(self)
         bar=QHBoxLayout()
         layout.addLayout(bar)
+        panes=QHBoxLayout()
+        layout.addLayout(panes,1)
         self.edit=QTextEdit()
         self.edit.setAcceptRichText(False)
-        self.edit.setMarkdown(source)
-        self.edit.setAutoFormatting(QTextEdit.AutoFormattingFlag.AutoBulletList)
-        layout.addWidget(self.edit)
-        for text,key,callback in [('굵게','Ctrl+B',self.bold),('소제목','Ctrl+Alt+2',self.heading),('목록','Ctrl+Shift+L',self.bullet)]:
+        self.edit.setPlaceholderText('마크다운 입력')
+        self.edit.setAccessibleName('마크다운 원문')
+        self.preview=LocalBrowser()
+        self.preview.setAccessibleName('실시간 미리보기')
+        self.preview.setOpenLinks(False)
+        panes.addWidget(self.edit,1)
+        panes.addWidget(self.preview,1)
+        self.edit.textChanged.connect(self.update_preview)
+        self.edit.setPlainText(source)
+        for text,key,callback in [('굵게','Ctrl+B',self.bold),('소제목','Ctrl+Alt+2',lambda:self.prefix('## ')),('목록','Ctrl+Shift+L',lambda:self.prefix('- '))]:
             button=QPushButton(text)
-            button.setShortcut(key)
+            shortcut=QShortcut(QKeySequence(key),self)
+            shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            shortcut.activated.connect(callback)
             button.setToolTip(key)
             button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             button.clicked.connect(callback)
             bar.addWidget(button)
         bar.addStretch()
+        bar.addWidget(QLabel('실시간 미리보기'))
+
+    def update_preview(self):
+        self.preview.setMarkdown(self.edit.toPlainText())
 
     def bold(self):
-        self.edit.setFontWeight(QFont.Weight.Normal if self.edit.fontWeight()>=QFont.Weight.Bold else QFont.Weight.Bold)
+        c=self.edit.textCursor()
+        selected=c.selectedText().replace('\u2029','\n')
+        c.insertText('**'+selected+'**')
+        if not selected:c.movePosition(QTextCursor.MoveOperation.Left,n=2)
+        self.edit.setTextCursor(c)
         self.edit.setFocus()
 
-    def heading(self):
-        cursor=self.edit.textCursor()
-        block=cursor.blockFormat()
-        level=0 if block.headingLevel()==2 else 2
-        block.setHeadingLevel(level)
-        cursor.setBlockFormat(block)
-        cursor.select(QTextCursor.SelectionType.BlockUnderCursor)
-        fmt=cursor.charFormat()
-        fmt.setFontPointSize(16 if level else 10)
-        fmt.setFontWeight(QFont.Weight.Bold if level else QFont.Weight.Normal)
-        cursor.mergeCharFormat(fmt)
-        self.edit.setFocus()
-
-    def bullet(self):
-        self.edit.textCursor().createList(QTextListFormat.Style.ListDisc)
+    def prefix(self,marker):
+        c=self.edit.textCursor()
+        c.movePosition(QTextCursor.MoveOperation.StartOfBlock)
+        if c.block().text().startswith(marker):
+            c.movePosition(QTextCursor.MoveOperation.Right,QTextCursor.MoveMode.KeepAnchor,len(marker))
+            c.removeSelectedText()
+        else:c.insertText(marker)
+        self.edit.setTextCursor(c)
         self.edit.setFocus()
