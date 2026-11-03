@@ -104,6 +104,18 @@ class Window(QMainWindow):
         evidence_layout.addWidget(QLabel('파일 변화  ·  비교할 버전'))
         evidence_layout.addWidget(self.versions)
         evidence_layout.addWidget(self.evidence)
+        self.version_notes=QTextBrowser()
+        self.version_notes.setMaximumHeight(74)
+        evidence_layout.addWidget(self.version_notes)
+        note_row=QHBoxLayout()
+        evidence_layout.addLayout(note_row)
+        self.version_note=QLineEdit()
+        self.version_note.setPlaceholderText('이 버전에 남기고 싶은 생각이나 작업 이유')
+        self.version_note.returnPressed.connect(self.save_version_note)
+        note_row.addWidget(self.version_note)
+        save_note=QPushButton('메모 추가')
+        save_note.clicked.connect(self.save_version_note)
+        note_row.addWidget(save_note)
         self.tabs.addWidget(panel)
         self.tabs.setSizes([350,580])
         self.versions.currentIndexChanged.connect(self.display_version)
@@ -663,8 +675,22 @@ class Window(QMainWindow):
             escape(r['body']).replace('\n','<br>')+'</p><p>'+spaces+'</p><hr><small>원래 위치<br>'+
             escape(s['path'])+'<br>근거 커밋<br>'+escape(s.get('commit','대기'))+'</small>'+
             ('<p>'+escape(error['error'])+'</p>' if error and error['error'] else ''))
+    def save_version_note(self):
+        rid=self.versions.currentData()
+        body=self.version_note.text().strip()
+        if rid and body:
+            with self.lib.db:
+                self.lib.db.execute('INSERT INTO pc_record_note VALUES (?,?)',(rid,body))
+            self.display_version()
+            self.statusBar().showMessage('선택한 버전에 메모를 남겼어요.')
+
     def display_version(self,*args):
         rid=self.versions.currentData()
+        self.version_note.clear()
+        self.version_note.setEnabled(bool(rid))
+        notes=self.lib.db.execute('SELECT body FROM pc_record_note WHERE record_id=? ORDER BY rowid',(rid,)).fetchall()
+        self.version_notes.setPlainText('\n'.join('내 메모 · '+n[0] for n in notes))
+        self.version_notes.setVisible(bool(notes))
         if not rid:
             return
         from .mcp_server import CapturedLibrary
