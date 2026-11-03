@@ -72,14 +72,22 @@ class Library:
     def version_bytes(self, source):
         return subprocess.run(['git','-c',f'safe.directory={self.repo.as_posix()}','show',source['commit']+':'+source['repo_path']],cwd=self.repo,capture_output=True,check=True).stdout
 
-    def workspace(self, pid):
+    def project_folder(self, pid):
         space = self.db.execute("SELECT name FROM para_space WHERE id=? AND kind='Project'", (pid,)).fetchone()
         if not space:
             raise ValueError('Project 공간을 선택하세요.')
         parent = self.home / 'Project'
         parent.mkdir(exist_ok=True)
         slug = re.sub(r'[^\w가-힣 -]', '_', space[0])[:60].strip()
-        folder = parent / (slug + '_' + pid[:8])
+        return parent / (slug + '_' + pid[:8])
+
+    def workspace(self, pid):
+        folder = self.project_folder(pid)
+        space = self.db.execute('SELECT name,created_by FROM para_space WHERE id=?',(pid,)).fetchone()
+        if space['created_by']=='ai':
+            folder.mkdir(exist_ok=True)
+            folder=folder/'AI 작업'
+        parent=folder.parent
         if folder.exists():
             return folder
         ids = [row[0] for row in self.db.execute("SELECT record_id FROM para_link WHERE para_space_id=? AND state='confirmed'", (pid,))]
