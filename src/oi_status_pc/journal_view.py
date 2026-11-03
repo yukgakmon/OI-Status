@@ -1,7 +1,7 @@
 """Project journal shown before the individual evidence records."""
 import re
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPushButton,
+from PySide6.QtWidgets import (QAbstractItemView, QListWidget, QListWidgetItem, QFrame, QHBoxLayout, QLabel, QPushButton,
                                QScrollArea, QVBoxLayout, QWidget)
 
 
@@ -19,19 +19,27 @@ class JournalOverview(QScrollArea):
         self.setWidgetResizable(True)
         self.setFrameShape(QFrame.Shape.NoFrame)
 
-    def render(self, groups, bodies, questions, proposals, times=None):
+    def render(self, groups, bodies, questions, proposals, times=None, mode=0):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(18, 10, 18, 10)
         layout.setSpacing(12)
-        layout.addWidget(label('최근 작업 일지 · 프로젝트별 흐름' if times is not None else '이 저장 시점에 확인한 변화'))
+        layout.addWidget(label('최근 작업  /  프로젝트별 변화'))
+        archive=QPushButton('저장한 일지 읽기')
+        archive.clicked.connect(self.read_entries)
+        layout.addWidget(archive)
+        if mode==1 and bodies:
+            write=QPushButton('모인 작업으로 하루 일지 쓰기')
+            write.clicked.connect(lambda:self.compose('하루 일지',list(bodies)))
+            layout.addWidget(write)
         for name, records in groups.items():
             if not records or name == '내 답변 필요':
                 continue
             card = QFrame()
             card.setFrameShape(QFrame.Shape.StyledPanel)
             box = QVBoxLayout(card)
-            heading = label(name)
+            heading = QPushButton(name+'  ▾')
+            heading.setCheckable(True)
             font = heading.font()
             font.setPointSize(14)
             font.setBold(True)
@@ -39,19 +47,38 @@ class JournalOverview(QScrollArea):
             box.addWidget(heading)
             ids = list(dict.fromkeys(rid for rid, _ in records))
             sentences = []
-            entries = {}
             for rid in ids:
                 body = bodies[rid].strip()
                 sentence = re.split(r'(?<=[.!?。])\s+|\n', body, maxsplit=1)[0]
                 if sentence and sentence not in sentences:
                     sentences.append(sentence)
-                if times is not None and sentence:
-                    entries.setdefault(times[rid], []).append(sentence)
-            if entries:
-                for (_,stamp), lines in entries.items():
-                    box.addWidget(label(stamp+'  ·  '+' '.join(dict.fromkeys(lines))))
-            else:
-                box.addWidget(label(' '.join(sentences[:2]) or '수집한 기록의 내용을 확인할 수 있어요.'))
+            if len(sentences)>1:
+                box.addWidget(label('이전에  ·  '+sentences[-1]))
+            box.addWidget(label('최근  ·  '+sentences[0] if sentences else '수집한 기록의 내용을 확인할 수 있어요.'))
+            timeline=QListWidget()
+            timeline.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+            timeline.setWordWrap(True)
+            for rid in ids:
+                item=QListWidgetItem(times[rid][1]+'   '+bodies[rid] if times else bodies[rid])
+                item.setData(Qt.ItemDataRole.UserRole,rid)
+                timeline.addItem(item)
+            timeline.itemDoubleClicked.connect(lambda item:self.open_records([item.data(Qt.ItemDataRole.UserRole)]))
+            section=QWidget()
+            detail=QVBoxLayout(section)
+            detail.addWidget(label('작업을 두 번 누르면 파일 변화를 볼 수 있어요.'))
+            detail.addWidget(timeline)
+            when=QPushButton('선택한 작업의 활동 날짜 입력')
+            when.clicked.connect(lambda checked=False,t=timeline:self.set_date(t.currentItem().data(Qt.ItemDataRole.UserRole)) if t.currentItem() else None)
+            detail.addWidget(when)
+            if mode==2:
+                save=QPushButton('선택한 작업으로 일지 쓰기')
+                save.setEnabled(False)
+                timeline.itemSelectionChanged.connect(lambda t=timeline,b=save:b.setEnabled(bool(t.selectedItems())))
+                save.clicked.connect(lambda checked=False,t=timeline,n=name:self.compose(n,[i.data(Qt.ItemDataRole.UserRole) for i in t.selectedItems()]))
+                detail.addWidget(save)
+            box.addWidget(section)
+            section.hide()
+            heading.toggled.connect(section.setVisible)
             row = QHBoxLayout()
             box.addLayout(row)
             self.action(row, f'변화 {len(ids)}건 보기', ids)

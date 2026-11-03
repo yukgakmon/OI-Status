@@ -1,5 +1,5 @@
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from .journal_view import JournalOverview
 from .navigation import ParaGraph, setup_library
 import json
@@ -78,6 +78,17 @@ class Window(QMainWindow):
         layout.addWidget(self.period)
         self.period.currentRowChanged.connect(self.refresh)
         self.overview=JournalOverview(self.open_journal_records)
+        self.grouping=QComboBox()
+        self.grouping.addItems(['시작 시 정리','하루 일지','직접 묶기'])
+        saved_mode=self.lib.db.execute("SELECT value FROM pc_setting WHERE key='journal_mode'").fetchone()
+        if saved_mode:self.grouping.setCurrentText(saved_mode[0])
+        self.grouping.currentTextChanged.connect(self.change_grouping)
+        layout.insertWidget(layout.indexOf(self.period),self.grouping)
+        self.lib.db.execute("CREATE TABLE IF NOT EXISTS pc_journal_entry(id INTEGER PRIMARY KEY,day TEXT,mode TEXT,title TEXT,body TEXT,records TEXT)")
+        self.overview.compose=self.compose_entry
+        self.overview.set_date=self.set_activity_date
+        self.overview.read_entries=self.read_entries
+        settings.addAction('저장한 작업 일지',self.read_entries)
         layout.addWidget(self.overview,1)
         self.back_button=QPushButton('‹ 작업 일지로 돌아가기')
         self.back_button.clicked.connect(self.switch_view)
@@ -145,14 +156,15 @@ class Window(QMainWindow):
         self.items.itemSelectionChanged.connect(self.update_accept_button)
         from PySide6.QtCore import QDate
         from PySide6.QtWidgets import QDateEdit
-        self.note_date=QDateEdit(QDate.currentDate())
+        day=(datetime.now(timezone(timedelta(hours=9)))-timedelta(hours=5)).date()
+        self.note_date=QDateEdit(QDate(day.year,day.month,day.day))
         self.note_date.setCalendarPopup(True)
         self.note_date.setDisplayFormat("yyyy-MM-dd '· 내 일지'")
         layout.addWidget(self.note_date)
         self.journal=QTextEdit()
         self.journal.setMaximumHeight(85)
         self.journal.setPlaceholderText('오늘 떠오른 생각이나 메모를 자유롭게 남겨보세요.')
-        self.note_key='journal:'+datetime.now().date().isoformat()
+        self.note_key='journal:'+day.isoformat()
         saved=self.lib.db.execute('SELECT value FROM pc_setting WHERE key=?',(self.note_key,)).fetchone()
         self.journal.setPlainText(saved[0] if saved else '')
         self.journal.textChanged.connect(self.save_note)
@@ -477,13 +489,56 @@ class Window(QMainWindow):
             QMessageBox.information(self,'폴더 등록',str(path)+'\n다음 수집부터 확인합니다.')
         except (OSError,ValueError) as exc:
             QMessageBox.warning(self,'등록 실패',str(exc))
+    def change_grouping(self,mode):
+        with self.lib.db:
+            self.lib.db.execute("INSERT OR REPLACE INTO pc_setting VALUES ('journal_mode',?)",(mode,))
+        self.period.setCurrentRow(0)
+        self.refresh()
+
+    def compose_entry(self,title,ids):
+        if not ids:return
+        draft='\n'.join('• '+self.journal_bodies[rid] for rid in ids)
+        if self.grouping.currentIndex()==1 and self.journal.toPlainText().strip():
+            draft+='\n\n'+self.journal.toPlainText().strip()
+        name,ok=QInputDialog.getText(self,'작업 일지','제목',text=title)
+        if not ok or not name.strip():return
+        body,ok=QInputDialog.getMultiLineText(self,'작업 일지',name,draft)
+        if not ok:return
+        day=self.note_date.date().toString('yyyy-MM-dd')
+        with self.lib.db:
+            self.lib.db.execute('INSERT INTO pc_journal_entry(day,mode,title,body,records) VALUES (?,?,?,?,?)',(day,self.grouping.currentText(),name,body,json.dumps(ids)))
+        self.refresh()
+        self.statusBar().showMessage('작업 일지를 저장했어요.')
+
+    def read_entries(self):
+        rows=self.lib.db.execute('SELECT day,title,body FROM pc_journal_entry ORDER BY id DESC').fetchall()
+        if not rows:
+            QMessageBox.information(self,'저장한 작업 일지','아직 저장한 일지가 없어요.');return
+        choices=[f"{i+1}. {r['day']} · {r['title']}" for i,r in enumerate(rows)]
+        choice,ok=QInputDialog.getItem(self,'저장한 작업 일지','읽을 일지',choices,0,False)
+        if ok:
+            row=rows[choices.index(choice)]
+            box=QMessageBox(self);box.setTextFormat(Qt.TextFormat.PlainText);box.setWindowTitle(row['title']);box.setText(row['body']);box.exec()
+
+    def set_activity_date(self,rid):
+        from datetime import date
+        key='activity_day:'+rid
+        saved=self.lib.db.execute('SELECT value FROM pc_setting WHERE key=?',(key,)).fetchone()
+        value,ok=QInputDialog.getText(self,'활동 날짜','활동한 날짜 (YYYY-MM-DD, 비워 두어도 됩니다)',text=saved[0] if saved else '')
+        if not ok:return
+        try: value=date.fromisoformat(value.strip()).isoformat() if value.strip() else ''
+        except ValueError:
+            QMessageBox.information(self,'날짜 확인','YYYY-MM-DD 형식으로 입력하세요.');return
+        with self.lib.db:self.lib.db.execute('INSERT OR REPLACE INTO pc_setting VALUES (?,?)',(key,value))
+        self.refresh()
+
     def capture_period(self):
         captures=self.lib.db.execute("SELECT id,started_at,trigger_kind FROM git_capture WHERE state='committed' ORDER BY started_at DESC,rowid DESC").fetchall()
         current=self.period.currentItem()
         chosen=current.data(256) if current else None
         self.period.blockSignals(True)
         self.period.clear()
-        self.period.addItem('작업 일지  ·  최근 저장 5회 모아 보기')
+        self.period.addItem('프로젝트별 최근 변화')
         for i,row in enumerate(captures):
             end=datetime.fromisoformat(row['started_at']).astimezone().strftime('%Y-%m-%d %H:%M:%S')
             if i+1<len(captures):
@@ -499,14 +554,26 @@ class Window(QMainWindow):
         index=next((i+1 for i,row in enumerate(captures) if row['id']==chosen),0)
         self.period.setCurrentRow(index)
         self.period.blockSignals(False)
-        selected=captures[index-1:index] if index else captures[:5]
+        selected=captures[index-1:index] if index else captures
+        if not index and self.grouping.currentIndex()==0:
+            starts=[i for i,r in enumerate(captures) if r['trigger_kind']=='startup']
+            if len(starts)>1:selected=captures[:starts[1]]
+        used=set()
+        if not index and self.grouping.currentIndex()==1:
+            for row in self.lib.db.execute("SELECT records FROM pc_journal_entry WHERE mode='하루 일지'"):
+                used.update(json.loads(row[0]))
+        dates=dict(self.lib.db.execute("SELECT key,value FROM pc_setting WHERE key LIKE 'activity_day:%'"))
         self.journal_times={}
         for capture in selected:
-            stamp=datetime.fromisoformat(capture['started_at']).astimezone()
+            stamp=datetime.fromisoformat(capture['started_at']).astimezone(timezone(timedelta(hours=9)))
             rows=self.lib.db.execute("""SELECT re.record_id FROM record_evidence re
                 JOIN git_capture_event ge ON ge.activity_event_id=re.activity_event_id WHERE ge.git_capture_id=?""",(capture['id'],))
             for row in rows:
-                self.journal_times[row[0]]=(capture['id'],stamp.strftime('%m월 %d일 %H:%M'))
+                if row[0] in used:continue
+                day=dates.get('activity_day:'+row[0])
+                day_label=(stamp-timedelta(hours=5)).strftime('%m/%d')
+                caption=('활동 '+day if day else '일지 '+day_label)+' · 수집 '+stamp.strftime('%m/%d %H:%M')
+                self.journal_times[row[0]]=(capture['id'],caption)
         return set(self.journal_times)
 
     def refresh(self):
@@ -576,6 +643,7 @@ class Window(QMainWindow):
                 contexts.setdefault(rid, []).append((name, state))
         topics=dict(self.lib.db.execute('SELECT record_id,name FROM pc_topic'))
         self.period.setVisible(mode==0)
+        self.grouping.setVisible(mode==0)
         period_ids=self.capture_period() if mode==0 else set()
         bodies={}
         for record in self.lib.search(self.query.text() if mode==1 else ""):
@@ -628,7 +696,8 @@ class Window(QMainWindow):
         self.accept_button.hide()
         if mode==0:
             proposed={(rid,name) for rid,links in contexts.items() for name,state in links if state=='proposed'}
-            self.overview.render(groups,bodies,questions,proposed,self.journal_times if self.period.currentRow()==0 else None)
+            self.journal_bodies=bodies
+            self.overview.render(groups,bodies,questions,proposed,self.journal_times,self.grouping.currentIndex())
         self.project_card.setVisible(visible and mode==1)
         self.link_card.setVisible(bool(self.matches) and mode==1)
         self.update_accept_button()
