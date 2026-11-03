@@ -1,5 +1,6 @@
 import sys
 from datetime import datetime
+from .journal_view import JournalOverview
 from .navigation import ParaGraph, setup_library
 import json
 import subprocess
@@ -60,7 +61,14 @@ class Window(QMainWindow):
             control.hide()
         history=QPushButton('파일 변화 이력')
         history.clicked.connect(self.show_history)
-        layout.addWidget(history)
+        settings.addAction('파일 변화 이력',history.click)
+        history.hide()
+        self.overview=JournalOverview(self.open_journal_records)
+        layout.addWidget(self.overview,1)
+        self.back_button=QPushButton('‹ 작업 일지로 돌아가기')
+        self.back_button.clicked.connect(self.switch_view)
+        layout.addWidget(self.back_button)
+        self.journal_detail=False
         self.purpose=QComboBox();self.purpose.addItems(['과거 기록 찾기','중단한 일 이어 하기','새 결과물에 활용하기']);layout.addWidget(self.purpose)
         self.query=QLineEdit();self.query.setPlaceholderText('찾을 주제 또는 Project 이름');self.query.textChanged.connect(self.refresh);layout.addWidget(self.query)
         self.spaces=QComboBox()
@@ -180,7 +188,28 @@ class Window(QMainWindow):
         except OSError as exc:
             QMessageBox.warning(self,name,str(exc))
 
+    def open_journal_records(self, ids):
+        self.journal_detail=True
+        self.overview.hide()
+        self.back_button.show()
+        self.items.show()
+        self.tabs.show()
+        self.journal.hide()
+        self.change_link_button.show()
+        self.accept_button.show()
+        self.items.clearSelection()
+        first=None
+        for index in range(self.items.count()):
+            item=self.items.item(index)
+            match=item.data(256) in ids
+            item.setHidden(not match)
+            if match and first is None:first=item
+        if first:
+            self.items.setCurrentItem(first)
+            self.detail()
+
     def switch_view(self,*args):
+        self.journal_detail=False
         mode=self.navigation.currentIndex()
         for widget in (self.purpose,self.query,self.intent,self.spaces,self.space_info):
             widget.setVisible(mode==1)
@@ -440,12 +469,14 @@ class Window(QMainWindow):
             """):
                 contexts.setdefault(rid, []).append((name, state))
         topics=dict(self.lib.db.execute('SELECT record_id,name FROM pc_topic'))
+        bodies={}
         for record in self.lib.search(self.query.text() if mode==1 else ""):
             if mode==0 and record['id'] not in questions and datetime.fromisoformat(record['created_at']).astimezone().date()!=datetime.now().date():
                 continue
             if linked is not None and record['id'] not in linked:
                 continue
             rid = record['id']
+            bodies[rid]=record['body']
             label = {'awaiting_context': '내 답변 필요', 'ready': '초안 검토 가능',
                      'failed': '처리 실패'}.get(states.get(rid), '처리 대기')
             if record['state'] == 'confirmed':
@@ -478,6 +509,19 @@ class Window(QMainWindow):
                 item = QListWidgetItem(title)
                 item.setData(256, rid)
                 self.items.addItem(item)
+        self.journal_detail=False
+        self.back_button.hide()
+        self.overview.setVisible(mode==0)
+        self.journal.setVisible(mode==0)
+        self.items.setVisible(mode==1)
+        self.tabs.setVisible(mode==1)
+        self.change_link_button.hide()
+        self.accept_button.hide()
+        if mode==0:
+            proposed={(rid,name) for rid,links in contexts.items() for name,state in links if state=='proposed'}
+            self.overview.render(groups,bodies,questions,proposed)
+        self.project_card.setVisible(visible and mode==1)
+        self.link_card.setVisible(bool(self.matches) and mode==1)
         self.update_accept_button()
     def refresh_spaces(self):
         selected=self.spaces.currentData()
