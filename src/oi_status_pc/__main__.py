@@ -665,6 +665,8 @@ class Window(QMainWindow):
             if record['state'] == 'confirmed':
                 label = '확정됨'
             title = record['title']
+            if rid in questions and mode==0:
+                label='내 답변 필요'
             if label == '내 답변 필요' and rid in questions:
                 title += '\n    ' + questions[rid]
             if mode == 0 and rid not in questions:

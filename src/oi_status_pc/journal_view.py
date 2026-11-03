@@ -39,6 +39,16 @@ class JournalOverview(QScrollArea):
         layout.setContentsMargins(18, 10, 18, 10)
         layout.setSpacing(12)
         layout.addWidget(label('최근 작업  /  프로젝트별 변화'))
+        waiting=groups.get('내 답변 필요', [])
+        if waiting:
+            rid,title=waiting[0]
+            layout.addWidget(label(f'Supporter 질문 {len(waiting)}건 · '+title.split('\n')[0]))
+            layout.addWidget(label(questions[rid]))
+            self.action(layout,'변화를 보고 답하기',[rid])
+            if len(waiting)>1:
+                self.action(layout,f'질문 전체 {len(waiting)}건 보기',[key for key,_ in waiting])
+        priority=QVBoxLayout()
+        layout.addLayout(priority)
         archive=QPushButton('저장한 일지 읽기')
         archive.clicked.connect(self.read_entries)
         layout.addWidget(archive)
@@ -47,9 +57,11 @@ class JournalOverview(QScrollArea):
             write.clicked.connect(lambda:self.compose('하루 일지',list(bodies)))
             layout.addWidget(write)
         rank={rid:i for i,rid in enumerate(bodies)}
-        projects=sorted(((name,records) for name,records in groups.items() if records and name!='내 답변 필요'),
+        unlinked='아직 연결되지 않은 변화'
+        projects=sorted(((name,records) for name,records in groups.items() if records and name not in ('내 답변 필요',unlinked)),
                         key=lambda pair:min(rank[rid] for rid,_ in pair[1]))
-        for name, records in projects[:limit]:
+        cards=[(unlinked,groups[unlinked])] if groups.get(unlinked) else []
+        for name, records in cards+projects[:limit]:
             card = QFrame()
             card.setFrameShape(QFrame.Shape.StyledPanel)
             box = QVBoxLayout(card)
@@ -87,20 +99,11 @@ class JournalOverview(QScrollArea):
             if suggested:
                 self.action(row, f'연결 제안 {len(suggested)}건 검토', suggested)
             row.addStretch()
-            layout.addWidget(card)
+            (priority if name==unlinked else layout).addWidget(card)
         if len(projects)>limit:
             more=QPushButton(f'이전 작업 더 보기 · 남은 묶음 {len(projects)-limit}개')
             more.clicked.connect(lambda:self.render(groups,bodies,questions,proposals,times,mode,limit+4))
             layout.addWidget(more)
-        waiting=groups.get('내 답변 필요', [])
-        for rid, title in waiting[:1]:
-            box = QVBoxLayout()
-            layout.addLayout(box)
-            box.addWidget(label('Supporter · '+title.split('\n')[0]))
-            box.addWidget(label(questions[rid]))
-            self.action(box, '변화를 보고 답하기', [rid])
-            if len(waiting)>1:
-                self.action(box,f'질문 전체 {len(waiting)}건 보기',[key for key,_ in waiting])
         if not any(groups.values()):
             layout.addWidget(label('아직 표시할 변화가 없어요. 동의한 폴더에 자료가 쌓이면 이곳에서 볼 수 있어요.'))
         layout.addStretch()
