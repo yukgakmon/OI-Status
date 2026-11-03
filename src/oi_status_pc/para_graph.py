@@ -5,7 +5,7 @@ from math import cos, sin, tau, ceil, sqrt
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, QUrl
-from PySide6.QtGui import QColor, QPen, QPainter, QDesktopServices, QPixmap
+from PySide6.QtGui import QColor, QFont, QPen, QPainter, QDesktopServices, QPixmap
 from PySide6.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QLabel, QPushButton,
     QGraphicsScene, QGraphicsView, QGraphicsEllipseItem, QGraphicsItem, QListWidget,
     QListWidgetItem, QSplitter, QMessageBox,QDialog,QTextBrowser)
@@ -19,7 +19,7 @@ class Canvas(QGraphicsView):
 
     def mouseMoveEvent(self,event):
         key=self.node_at(event)
-        if key and not event.buttons():self.hover_node(key)
+        if not event.buttons():self.hover_node(key)
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self,event):
@@ -40,6 +40,8 @@ class ParaGraph(QWidget):
         super().__init__(parent)
         self.lib=lib
         self.selected_key=None
+        self.setFont(QFont('Malgun Gothic',10))
+        self.setStyleSheet("QLabel {color:#3d394b} QListWidget {background:#f8f7fb;border:1px solid #dedbe6} QPushButton {padding:5px 10px}")
         layout=QVBoxLayout(self)
         bar=QHBoxLayout()
         layout.addLayout(bar)
@@ -49,7 +51,7 @@ class ParaGraph(QWidget):
         reset.clicked.connect(self.reset)
         bar.addWidget(reset)
         split=QSplitter()
-        layout.addWidget(split)
+        layout.addWidget(split,1)
         self.scene=QGraphicsScene(self)
         self.view=Canvas(self.scene)
         self.view.setMouseTracking(True)
@@ -58,7 +60,7 @@ class ParaGraph(QWidget):
         self.view.setRenderHint(QPainter.RenderHint.Antialiasing)
         self.view.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
         self.view.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
-        self.view.setBackgroundBrush(QColor('#f3f6f5'))
+        self.view.setBackgroundBrush(QColor('#202027'))
         split.addWidget(self.view)
         side=QWidget()
         box=QVBoxLayout(side)
@@ -95,19 +97,19 @@ class ParaGraph(QWidget):
             old=edges.get((a,b))
             if not old or old[1]:edges[a,b]=(reason,proposed)
             if b not in children[a]:children[a].append(b)
-        palette={'Project':'#197c69','Area':'#5c68b5','Recource':'#ae711c','Archive':'#78657d'}
+        palette={'Project':'#a99beb','Area':'#81adca','Recource':'#d4ad7e','Archive':'#9a96a6'}
         roots=[]
         for kind,color in palette.items():
             key=('kind',kind);roots.append(key);node(key,'Resource' if kind=='Recource' else kind,color)
         for sid,kind,name in self.lib.db.execute('SELECT id,kind,name FROM para_space ORDER BY name'):
             key=('space',sid);node(key,name,palette[kind]);edge(('kind',kind),key,'PARA 소속')
         for rid,title in self.lib.db.execute('SELECT id,title FROM record ORDER BY created_at'):
-            node(('record',rid),title,'#487783')
+            node(('record',rid),title,'#b0adb9')
         for sid,rid,state,reason,topic in self.lib.db.execute("""SELECT l.para_space_id,l.record_id,l.state,l.reason,t.name
             FROM para_link l LEFT JOIN pc_topic t ON t.record_id=l.record_id WHERE l.state IN ('confirmed','proposed')"""):
             parent=('space',sid)
             if topic:
-                key=('topic',sid,topic);node(key,topic,'#82a391')
+                key=('topic',sid,topic);node(key,topic,'#88b6a6')
                 edge(parent,key,'소주제',state=='proposed');parent=key
             edge(parent,('record',rid),reason,state=='proposed')
         hierarchy={k:list(v) for k,v in children.items()}
@@ -133,30 +135,53 @@ class ParaGraph(QWidget):
                     place(child,cursor,cursor+span,depth+1);cursor+=span
             place(root,-tau/2,tau/2,0)
         missing=[k for k in names if k not in positions]
-        self.base_nodes=set(roots)|{k for k in names if k[0]=='space'}|set(missing)
+        
         columns=max(1,ceil(sqrt(len(missing))))
         y=max(y for x,y in positions.values())+120
         for i,k in enumerate(missing):positions[k]=(200+i%columns*175,y+i//columns*75)
+        # Relax the initial layout around actual links. Bound pairwise work on large vaults.
+        if len(positions)<=180:
+            anchors=positions.copy()
+            keys=list(positions)
+            for _ in range(55):
+                motion={k:[0.,0.] for k in keys}
+                for index,k in enumerate(keys):
+                    x,y=positions[k]
+                    for peer in keys[index+1:]:
+                        dx=x-positions[peer][0];dy=y-positions[peer][1]
+                        dist=max(1.,sqrt(dx*dx+dy*dy))
+                        force=min(8.,30000/(dist*dist))/dist
+                        for axis,step in enumerate((dx*force,dy*force)):
+                            motion[k][axis]+=step;motion[peer][axis]-=step
+                for a,b in edges:
+                    dx=positions[b][0]-positions[a][0];dy=positions[b][1]-positions[a][1]
+                    pull=.06*(1-100/max(1.,sqrt(dx*dx+dy*dy)))
+                    for axis,step in enumerate((dx*pull,dy*pull)):
+                        motion[a][axis]+=step;motion[b][axis]-=step
+                for k,(x,y) in list(positions.items()):
+                    positions[k]=(x+motion[k][0]+.025*(anchors[k][0]-x),
+                                  y+motion[k][1]+.025*(anchors[k][1]-y))
         self.scene.blockSignals(True)
         self.scene.clear();self.nodes={};self.lines={}
         self.pending_label=None
         if missing:
             caption=self.scene.addSimpleText('PARA 연결 대기 · '+str(len(missing))+'건')
-            caption.setPos(165,y-46)
+            caption.setBrush(QColor('#b6b3c1'));caption.setPos(165,y-46)
             self.pending_label=caption
         for (a,b),(reason,proposed) in edges.items():
             self.neighbors[a][b]=self.neighbors[b][a]=('제안 · ' if proposed else '')+reason
-            pen=QPen(QColor('#96aca5'),2)
+            pen=QPen(QColor('#777484'),1.25)
             if proposed:pen.setStyle(Qt.PenStyle.DashLine)
             self.lines[a,b]=self.scene.addLine(*positions[a],*positions[b],pen)
         for k,title in names.items():
             radius=min(20,7+sqrt(len(self.neighbors[k]))*2)+(4 if k[0]=='kind' else 0)
-            dot=self.scene.addEllipse(-radius,-radius,2*radius,2*radius,QPen(QColor('white'),2),QColor(colors[k]))
+            dot=self.scene.addEllipse(-radius,-radius,2*radius,2*radius,QPen(Qt.PenStyle.NoPen),QColor(colors[k]))
             dot.setPos(*positions[k]);dot.setZValue(1);dot.setToolTip(title)
             dot.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable)
             dot.setData(0,k);self.nodes[k]=dot
             caption=self.scene.addSimpleText(title if len(title)<=19 else title[:18]+'…')
-            caption.setParentItem(dot);caption.setPos(-caption.boundingRect().width()/2,radius+2)
+            caption.setFont(QFont('Malgun Gothic',11))
+            caption.setBrush(QColor('#e1dee9'));caption.setParentItem(dot);caption.setPos(-caption.boundingRect().width()/2,radius+2)
             caption.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
         self.scene.blockSignals(False)
         self.reset()
@@ -203,20 +228,21 @@ class ParaGraph(QWidget):
         self.reveal(k)
 
     def reveal(self,k):
-        branch=self.branch
-        if k and k[0] in ('kind','space'):
-            branch={k,*self.hierarchy.get(k,())}
-        elif k and k[0]=='topic':
-            parent=('space',k[1])
-            branch={parent,*self.hierarchy.get(parent,()),*self.hierarchy.get(k,())}
-        elif k and k[0]=='record' and k not in branch:
-            branch={k,*self.neighbors[k]}
-        self.branch=branch
-        visible=self.local_keys if self.local_keys is not None else self.base_nodes|branch
+        k=k or self.selected_key
+        branch={k,*self.neighbors[k]} if k else set()
+        visible=self.local_keys
         for key,item in self.nodes.items():
-            item.setVisible(key in visible)
-            item.childItems()[0].setVisible(key[0] in ('kind','space') or key in branch or key==k or self.local_keys is not None)
-        for (a,b),line in self.lines.items():line.setVisible(a in visible and b in visible)
+            item.setVisible(visible is None or key in visible)
+            item.setOpacity(1 if not k or key in branch else .42)
+            item.childItems()[0].setVisible(key[0] in ('kind','space') or key in branch)
+        for pair,line in self.lines.items():
+            line.setVisible(visible is None or all(endpoint in visible for endpoint in pair))
+            active=k in pair
+            pen=line.pen()
+            pen.setColor(QColor('#c3b1ff' if active else '#777484'))
+            pen.setWidthF(2.2 if active else 1.25)
+            line.setPen(pen)
+            line.setOpacity(1 if active else .48 if k else .75)
 
     def preview_record(self,k):
         path=Path(self.lib.source(k[1])['path'])
