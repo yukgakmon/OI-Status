@@ -86,6 +86,7 @@ class Window(QMainWindow):
         layout.insertWidget(layout.indexOf(self.period),self.grouping)
         self.lib.db.execute("CREATE TABLE IF NOT EXISTS pc_journal_entry(id INTEGER PRIMARY KEY,day TEXT,mode TEXT,title TEXT,body TEXT,records TEXT)")
         self.overview.compose=self.compose_entry
+        self.overview.open_questions=self.open_questions
         self.overview.set_date=self.set_activity_date
         self.overview.read_entries=self.read_entries
         settings.addAction('저장한 작업 일지',self.read_entries)
@@ -528,10 +529,34 @@ class Window(QMainWindow):
         draft='\n'.join('• '+self.journal_bodies[rid] for rid in ids)
         if self.grouping.currentIndex()==1 and self.journal.toPlainText().strip():
             draft+='\n\n'+self.journal.toPlainText().strip()
-        name,ok=QInputDialog.getText(self,'작업 일지','제목',text=title)
-        if not ok or not name.strip():return
-        body,ok=QInputDialog.getMultiLineText(self,'작업 일지',name,draft)
-        if not ok:return
+        dialog=QDialog(self)
+        dialog.setWindowTitle('작업 일지 작성')
+        dialog.resize(940,590)
+        layout=QVBoxLayout(dialog)
+        layout.addWidget(QLabel('선택한 작업을 보며 제목과 본문을 다듬어 주세요.'))
+        split=QSplitter()
+        layout.addWidget(split,1)
+        sources=QTextBrowser()
+        sources.setHtml(f'<h3>포함할 기록 {len(ids)}건</h3>'+''.join(
+            '<h4>'+escape(self.overview.file_names.get(rid,'기록'))+'</h4><p>'+
+            escape(self.journal_bodies[rid])+'</p>' for rid in ids))
+        split.addWidget(sources)
+        editor=QWidget()
+        fields=QVBoxLayout(editor)
+        fields.addWidget(QLabel('일지 제목'))
+        name_field=QLineEdit(title)
+        fields.addWidget(name_field)
+        fields.addWidget(QLabel('일지 본문'))
+        body_field=QTextEdit()
+        body_field.setPlainText(draft)
+        fields.addWidget(body_field)
+        split.addWidget(editor)
+        split.setSizes([330,600])
+        save=self.dialog_actions(dialog,layout,'일지 저장')
+        name_field.textChanged.connect(lambda value:save.setEnabled(bool(value.strip())))
+        if not dialog.exec():return
+        name=name_field.text().strip()
+        body=body_field.toPlainText()
         day=self.note_date.date().toString('yyyy-MM-dd')
         with self.lib.db:
             self.lib.db.execute('INSERT INTO pc_journal_entry(day,mode,title,body,records) VALUES (?,?,?,?,?)',(day,self.grouping.currentText(),name,body,json.dumps(ids)))
@@ -904,18 +929,67 @@ class Window(QMainWindow):
         self.refresh_spaces()
         self.statusBar().showMessage(f'선택한 기록 {len(ids)}건을 원하는 공간에 연결했습니다.')
 
+    @staticmethod
+    def dialog_actions(dialog,layout,caption):
+        row=QHBoxLayout()
+        layout.addLayout(row)
+        row.addStretch()
+        cancel=QPushButton('취소')
+        cancel.clicked.connect(dialog.reject)
+        row.addWidget(cancel)
+        save=QPushButton(caption)
+        save.setStyleSheet('background:#205e4d;color:white;padding:7px 18px;border-radius:4px')
+        save.clicked.connect(dialog.accept)
+        row.addWidget(save)
+        return save
+
+    def open_questions(self,ids):
+        if len(ids)>1:
+            labels=[f'{i+1}. '+self.overview.file_names.get(rid,'기록') for i,rid in enumerate(ids)]
+            choice,ok=QInputDialog.getItem(self,'맥락 질문','답할 파일',labels,0,False)
+            if not ok:return
+            ids=[ids[labels.index(choice)]]
+        rid=ids[0]
+        q=self.lib.db.execute("SELECT * FROM context_question WHERE record_id=? AND state='open' ORDER BY rowid DESC LIMIT 1",(rid,)).fetchone()
+        if not q:return
+        self.open_journal_records(ids)
+        dialog=QDialog(self)
+        dialog.setWindowTitle('변화를 보고 답하기')
+        dialog.resize(1000,650)
+        layout=QVBoxLayout(dialog)
+        layout.addWidget(QLabel('파일 변화  ·  '+self.overview.file_names.get(rid,'기록')))
+        evidence=QTextBrowser()
+        evidence.setHtml(self.evidence.toHtml())
+        layout.addWidget(evidence,3)
+        prompt=QLabel(q['question'])
+        prompt.setTextFormat(Qt.TextFormat.PlainText)
+        prompt.setWordWrap(True)
+        prompt.setStyleSheet('background:#e4f1eb;color:#174a39;padding:10px;font-weight:bold')
+        layout.addWidget(prompt)
+        answer=QTextEdit()
+        answer.setPlaceholderText('이때 어떤 생각으로 바꿨는지 적어주세요.')
+        layout.addWidget(answer,1)
+        save=self.dialog_actions(dialog,layout,'답변 저장')
+        save.setEnabled(False)
+        answer.textChanged.connect(lambda:save.setEnabled(bool(answer.toPlainText().strip())))
+        if dialog.exec():self.save_context_answer(q,answer.toPlainText().strip())
+
     def answer(self):
         if not self.selected():return
         q=self.lib.db.execute("SELECT * FROM context_question WHERE record_id=? AND state='open' LIMIT 1",(self.selected()[0],)).fetchone()
         if not q:return
         answer=self.answer_input.text().strip()
         if answer and self.answer_row.isEnabled() and len(self.selected())==1:
-            from .core import uid,now
+            self.save_context_answer(q,answer)
+
+    def save_context_answer(self,q,answer):
+        from .core import uid,now
+        with self.lib.db:
+            if not self.lib.db.execute("UPDATE context_question SET state='answered' WHERE id=? AND state='open'",(q['id'],)).rowcount:return
             self.lib.db.execute('INSERT INTO context_answer(id,question_id,body,answered_at) VALUES (?,?,?,?)',(uid(),q['id'],answer,now()))
-            self.lib.db.execute("UPDATE context_question SET state='answered' WHERE id=?",(q['id'],))
             self.lib.db.execute("UPDATE pc_pending SET state='pending' WHERE record_id=? AND state='awaiting_context'",(q['record_id'],))
-            self.lib.db.commit();self.detail()
-            self.draft()
+        self.refresh()
+        self.draft()
     def open_source(self):
         if self.selected():
             path=Path(self.lib.source(self.selected()[0])['path'])

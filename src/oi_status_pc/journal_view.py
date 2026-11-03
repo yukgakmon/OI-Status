@@ -49,17 +49,18 @@ class JournalOverview(QScrollArea):
             rid,title=waiting[0]
             layout.addWidget(label(f'Supporter 질문 {len(waiting)}건 · '+title.split('\n')[0]))
             layout.addWidget(label(questions[rid]))
-            self.action(layout,'변화를 보고 답하기',[rid])
+            self.action(layout,'변화를 보고 답하기',[rid],self.open_questions)
             if len(waiting)>1:
-                self.action(layout,f'질문 전체 {len(waiting)}건 보기',[key for key,_ in waiting])
+                self.action(layout,f'질문 전체 {len(waiting)}건 보기',[key for key,_ in waiting],self.open_questions)
         priority=QVBoxLayout()
         layout.addLayout(priority)
         archive=QPushButton('저장한 일지 읽기')
         archive.clicked.connect(self.read_entries)
         layout.addWidget(archive)
-        if mode==1 and bodies:
-            write=QPushButton('모인 작업으로 하루 일지 쓰기')
-            write.clicked.connect(lambda:self.compose('하루 일지',list(bodies)))
+        if mode!=2 and bodies:
+            title='하루 일지' if mode==1 else '이번 작업 일지'
+            write=QPushButton(f'{title} 쓰기 · 기록 {len(bodies)}건')
+            write.clicked.connect(lambda:self.compose(title,list(bodies)))
             layout.addWidget(write)
         rank={rid:i for i,rid in enumerate(bodies)}
         unlinked='아직 연결되지 않은 변화'
@@ -166,6 +167,7 @@ class JournalOverview(QScrollArea):
         date_button.clicked.connect(lambda:self.set_date(tree.currentItem().data(0,role)))
         layout.addWidget(date_button)
         if mode==2:
+            layout.addWidget(label('① 함께 남길 작업을 체크하세요.   ② 아래 버튼으로 일지를 작성하세요.'))
             save=QPushButton()
             def selected():
                 return [node.child(i).data(0,role) for node in batches.values()
@@ -180,7 +182,7 @@ class JournalOverview(QScrollArea):
             layout.addWidget(save)
         self.show_timeline(page)
 
-    def action(self, layout, title, ids):
+    def action(self, layout, title, ids, callback=None):
         button = QPushButton(title)
-        button.clicked.connect(lambda checked=False: self.open_records(ids))
+        button.clicked.connect(lambda checked=False: (callback or self.open_records)(ids))
         layout.addWidget(button)
