@@ -44,7 +44,7 @@ class Window(QMainWindow):
         widget=QWidget(); self.setCentralWidget(widget)
         layout=QVBoxLayout(widget)
         self.navigation=QTabWidget()
-        for name in ('오늘의 변화', '자료 찾기', 'PARA 그래프'):
+        for name in ('최근 작업', '자료 찾기', 'PARA 그래프'):
             self.navigation.addTab(QWidget(),name)
         self.navigation.setMaximumHeight(self.navigation.tabBar().sizeHint().height()+6)
         layout.addWidget(self.navigation)
@@ -63,6 +63,10 @@ class Window(QMainWindow):
         history.clicked.connect(self.show_history)
         settings.addAction('파일 변화 이력',history.click)
         history.hide()
+        self.period=QComboBox()
+        self.period.setAccessibleName('수집 기록 선택')
+        layout.addWidget(self.period)
+        self.period.currentIndexChanged.connect(self.refresh)
         self.overview=JournalOverview(self.open_journal_records)
         layout.addWidget(self.overview,1)
         self.back_button=QPushButton('‹ 작업 일지로 돌아가기')
@@ -116,6 +120,12 @@ class Window(QMainWindow):
         self.change_link_button.clicked.connect(self.link)
         layout.addWidget(self.change_link_button)
         self.items.itemSelectionChanged.connect(self.update_accept_button)
+        from PySide6.QtCore import QDate
+        from PySide6.QtWidgets import QDateEdit
+        self.note_date=QDateEdit(QDate.currentDate())
+        self.note_date.setCalendarPopup(True)
+        self.note_date.setDisplayFormat("yyyy-MM-dd '· 내 일지'")
+        layout.addWidget(self.note_date)
         self.journal=QTextEdit()
         self.journal.setMaximumHeight(85)
         self.journal.setPlaceholderText('오늘 떠오른 생각이나 메모를 자유롭게 남겨보세요.')
@@ -123,6 +133,7 @@ class Window(QMainWindow):
         saved=self.lib.db.execute('SELECT value FROM pc_setting WHERE key=?',(self.note_key,)).fetchone()
         self.journal.setPlainText(saved[0] if saved else '')
         self.journal.textChanged.connect(self.save_note)
+        self.note_date.dateChanged.connect(self.load_note)
         layout.addWidget(self.journal)
         self.graph=ParaGraph(self.lib,self)
         layout.addWidget(self.graph,1)
@@ -147,6 +158,13 @@ class Window(QMainWindow):
         first=self.lib.db.execute("DELETE FROM pc_setting WHERE key='first_capture'").rowcount
         self.lib.db.commit()
         QTimer.singleShot(0,self.startup if login_capture or first else self.resume_pending)
+
+    def load_note(self, day):
+        self.note_key='journal:'+day.toString('yyyy-MM-dd')
+        row=self.lib.db.execute('SELECT value FROM pc_setting WHERE key=?',(self.note_key,)).fetchone()
+        self.journal.blockSignals(True)
+        self.journal.setPlainText(row[0] if row else '')
+        self.journal.blockSignals(False)
 
     def save_note(self):
         with self.lib.db:
@@ -195,6 +213,7 @@ class Window(QMainWindow):
         self.items.show()
         self.tabs.show()
         self.journal.hide()
+        self.note_date.hide()
         self.change_link_button.show()
         self.accept_button.show()
         self.items.clearSelection()
@@ -217,6 +236,7 @@ class Window(QMainWindow):
             self.reuse_button.setVisible(mode==1)
             self.download_button.setVisible(mode==1)
             self.folder_button.setVisible(mode==1)
+        self.note_date.setVisible(mode==0)
         self.journal.setVisible(mode==0)
         self.accept_button.setVisible(mode==0)
         self.change_link_button.setVisible(mode==0)
@@ -403,6 +423,26 @@ class Window(QMainWindow):
         if folder and QMessageBox.question(self,'폴더 접근 동의',folder+'\n하위 폴더의 파일을 읽고 개인 저장소에 복사합니다.\n설치·임시 파일, .git, node_modules는 제외합니다.\nCodex 자동 처리를 켜면 캡처한 파일 내용과 이미지가 Codex로 전달됩니다.\n동의하시겠습니까?')==QMessageBox.StandardButton.Yes:
             try:self.lib.add_source(folder,True)
             except Exception as exc:QMessageBox.warning(self,'등록 실패',str(exc))
+    def capture_period(self):
+        captures=self.lib.db.execute("SELECT id,started_at FROM git_capture WHERE state='committed' ORDER BY started_at DESC,rowid DESC").fetchall()
+        chosen=self.period.currentData()
+        self.period.blockSignals(True)
+        self.period.clear()
+        for i,row in enumerate(captures):
+            end=datetime.fromisoformat(row['started_at']).astimezone().strftime('%Y-%m-%d %H:%M:%S')
+            if i+1<len(captures):
+                start=datetime.fromisoformat(captures[i+1]['started_at']).astimezone().strftime('%Y-%m-%d %H:%M:%S')
+                caption=f'{start} → {end}'
+            else:
+                caption='최초 수집 · '+end
+            self.period.addItem(('최근 · ' if i==0 else '')+caption,row['id'] if i else None)
+        index=max(0,self.period.findData(chosen)) if chosen else 0
+        self.period.setCurrentIndex(index)
+        self.period.blockSignals(False)
+        if not captures:return set()
+        return {r[0] for r in self.lib.db.execute("""SELECT re.record_id FROM record_evidence re
+            JOIN git_capture_event ge ON ge.activity_event_id=re.activity_event_id WHERE ge.git_capture_id=?""",(captures[index]['id'],))}
+
     def refresh(self):
         if not hasattr(self,'project_card'):
             self.project_card=QWidget()
@@ -469,9 +509,11 @@ class Window(QMainWindow):
             """):
                 contexts.setdefault(rid, []).append((name, state))
         topics=dict(self.lib.db.execute('SELECT record_id,name FROM pc_topic'))
+        self.period.setVisible(mode==0)
+        period_ids=self.capture_period() if mode==0 else set()
         bodies={}
         for record in self.lib.search(self.query.text() if mode==1 else ""):
-            if mode==0 and record['id'] not in questions and datetime.fromisoformat(record['created_at']).astimezone().date()!=datetime.now().date():
+            if mode==0 and record['id'] not in period_ids:
                 continue
             if linked is not None and record['id'] not in linked:
                 continue
@@ -512,6 +554,7 @@ class Window(QMainWindow):
         self.journal_detail=False
         self.back_button.hide()
         self.overview.setVisible(mode==0)
+        self.note_date.setVisible(mode==0)
         self.journal.setVisible(mode==0)
         self.items.setVisible(mode==1)
         self.tabs.setVisible(mode==1)

@@ -1,6 +1,5 @@
 """Project journal shown before the individual evidence records."""
 import re
-from datetime import date
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPushButton,
                                QScrollArea, QVBoxLayout, QWidget)
@@ -25,7 +24,7 @@ class JournalOverview(QScrollArea):
         layout = QVBoxLayout(page)
         layout.setContentsMargins(18, 10, 18, 10)
         layout.setSpacing(12)
-        layout.addWidget(label(date.today().strftime('%Y년 %m월 %d일') + '  ·  작업 일지'))
+        layout.addWidget(label('수집 시점에 확인한 변화'))
         for name, records in groups.items():
             if not records or name == '내 답변 필요':
                 continue
