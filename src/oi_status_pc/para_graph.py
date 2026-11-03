@@ -1,4 +1,5 @@
 """Interactive Library graph. Layout anchors never imply a stored relationship."""
+from .document_view import DocumentView
 from collections import defaultdict
 from functools import lru_cache
 from math import cos, sin, tau, ceil, sqrt
@@ -8,7 +9,7 @@ from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QFont, QPen, QPainter, QDesktopServices, QPixmap
 from PySide6.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QLabel, QPushButton,
     QGraphicsScene, QGraphicsView, QGraphicsEllipseItem, QGraphicsItem, QListWidget,
-    QListWidgetItem, QSplitter, QMessageBox,QDialog,QTextBrowser)
+    QListWidgetItem, QSplitter, QMessageBox,QDialog,QTextBrowser,QInputDialog)
 
 
 class Canvas(QGraphicsView):
@@ -48,6 +49,15 @@ class ParaGraph(QWidget):
         layout.addLayout(bar)
         bar.addWidget(QLabel('Library   /   PARA 그래프'))
         bar.addStretch()
+        create=QPushButton('＋ 프로젝트')
+        create.clicked.connect(self.create_project)
+        bar.addWidget(create)
+        self.topic_button=QPushButton('＋ 소주제')
+        self.topic_button.clicked.connect(self.add_topic)
+        bar.addWidget(self.topic_button)
+        self.rename_button=QPushButton('프로젝트 이름 변경')
+        self.rename_button.clicked.connect(self.rename_project)
+        bar.addWidget(self.rename_button)
         reset=QPushButton('전체 보기')
         reset.clicked.connect(self.reset)
         bar.addWidget(reset)
@@ -104,6 +114,8 @@ class ParaGraph(QWidget):
             key=('kind',kind);roots.append(key);node(key,'Resource' if kind=='Recource' else kind,color)
         for sid,kind,name in self.lib.db.execute('SELECT id,kind,name FROM para_space ORDER BY name'):
             key=('space',sid);node(key,name,palette[kind]);edge(('kind',kind),key,'PARA 소속')
+        for sid,name in self.lib.db.execute('SELECT project_id,name FROM pc_project_topic'):
+            key=('topic',sid,name);node(key,name,'#88b6a6');edge(('space',sid),key,'소주제')
         for rid,title in self.lib.db.execute('SELECT id,title FROM record ORDER BY created_at'):
             node(('record',rid),title,'#b0adb9')
         for sid,rid,state,reason,topic in self.lib.db.execute("""SELECT l.para_space_id,l.record_id,l.state,l.reason,t.name
@@ -201,6 +213,7 @@ class ParaGraph(QWidget):
         if self.pending_label:self.pending_label.show()
         for item in [*self.nodes.values(),*self.lines.values()]:
             item.show();item.setOpacity(1)
+        self.topic_button.setEnabled(False);self.rename_button.setEnabled(False)
         self.selected_key=None
         self.local_keys=None
         self.branch=set()
@@ -218,6 +231,8 @@ class ParaGraph(QWidget):
         self.local_keys=None
         if self.pending_label:self.pending_label.show()
         self.selected_key=k
+        project=k[0]=='space' and ('kind','Project') in self.neighbors[k]
+        self.topic_button.setEnabled(project);self.rename_button.setEnabled(project)
         near=self.neighbors[k]
         for key,item in self.nodes.items():
             item.show();item.setOpacity(1 if key==k or key in near else .28)
@@ -273,6 +288,38 @@ class ParaGraph(QWidget):
             line.setPen(pen)
             line.setOpacity(1 if active else .48 if k else .75)
 
+    def create_project(self):
+        name,ok=QInputDialog.getText(self,'프로젝트 추가','프로젝트 이름')
+        if not ok or not name.strip():return
+        criterion,ok=QInputDialog.getText(self,'프로젝트 추가','어떤 결과물을 위해 기록을 모으나요?')
+        if not ok or not criterion.strip():return
+        if self.name_exists(name):return
+        pid=self.lib.project(name.strip(),criterion.strip())
+        self.reload();self.select(('space',pid),True)
+
+    def name_exists(self,name):
+        if self.lib.db.execute("SELECT 1 FROM para_space WHERE name=? AND kind='Project'",(name.strip(),)).fetchone():
+            QMessageBox.information(self,'이름 확인','이미 사용 중인 프로젝트 이름이에요.');return True
+        return False
+
+    def rename_project(self):
+        key=self.selected_key
+        name,ok=QInputDialog.getText(self,'프로젝트 이름 변경','새 이름',text=self.names[key])
+        if not ok or not name.strip() or name.strip()==self.names[key] or self.name_exists(name):return
+        folder=self.lib.project_folder(key[1])
+        with self.lib.db:
+            if folder.exists():
+                self.lib.db.execute("INSERT OR IGNORE INTO pc_setting VALUES (?,?)",('folder-name:'+key[1],folder.name))
+            self.lib.db.execute('UPDATE para_space SET name=? WHERE id=?',(name.strip(),key[1]))
+        self.reload()
+
+    def add_topic(self):
+        pid=self.selected_key[1]
+        name,ok=QInputDialog.getText(self,'소주제 추가',self.names[self.selected_key]+' 안에 만들 소주제')
+        if not ok or not name.strip():return
+        with self.lib.db:self.lib.db.execute('INSERT OR IGNORE INTO pc_project_topic VALUES (?,?)',(pid,name.strip()))
+        self.reload();self.select(('topic',pid,name.strip()),True)
+
     def preview_record(self,k):
         path=Path(self.lib.source(k[1])['path'])
         if not path.is_file():
@@ -285,11 +332,13 @@ class ParaGraph(QWidget):
             picture=QLabel()
             picture.setPixmap(QPixmap(str(path)).scaled(810,540,Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation))
             layout.addWidget(picture)
-        elif path.suffix.lower() in ('.md','.txt','.py','.js','.json','.csv','.html','.css','.ts','.sql'):
+        elif path.suffix.lower() in ('.md','.txt','.py','.js','.json','.csv','.html','.htm','.markdown','.css','.ts','.sql'):
             text=QTextBrowser()
             try:
                 with path.open(encoding='utf-8-sig',errors='replace') as stream:content=stream.read(200001)
-                text.setPlainText(content[:200000]+('\n… 미리보기 일부' if len(content)>200000 else ''))
+                if path.suffix.lower() in ('.md','.markdown','.html','.htm'):
+                    text=DocumentView(content[:200000]+('\n… 미리보기 일부' if len(content)>200000 else ''),path.suffix.lower() in ('.html','.htm'))
+                else:text.setPlainText(content[:200000]+('\n… 미리보기 일부' if len(content)>200000 else ''))
             except OSError as exc:text.setPlainText(str(exc))
             layout.addWidget(text)
         else:

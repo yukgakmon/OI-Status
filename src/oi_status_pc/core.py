@@ -33,6 +33,7 @@ class Library:
         self.db.execute('CREATE TABLE IF NOT EXISTS pc_snapshot (path TEXT PRIMARY KEY, root_id TEXT, sha TEXT, record_id TEXT, repo_path TEXT)')
         self.db.execute('CREATE TABLE IF NOT EXISTS pc_pending (record_id TEXT PRIMARY KEY, state TEXT NOT NULL DEFAULT \'pending\', error TEXT)')
         self.db.execute('CREATE TABLE IF NOT EXISTS pc_setting (key TEXT PRIMARY KEY, value TEXT)')
+        self.db.execute("CREATE TABLE IF NOT EXISTS pc_project_topic(project_id TEXT REFERENCES para_space(id),name TEXT NOT NULL,PRIMARY KEY(project_id,name))")
         self.db.execute('CREATE TABLE IF NOT EXISTS pc_topic(record_id TEXT PRIMARY KEY REFERENCES record(id), name TEXT NOT NULL)')
         self.db.execute('CREATE TABLE IF NOT EXISTS pc_record_note(record_id TEXT NOT NULL REFERENCES record(id), body TEXT NOT NULL)')
         if not self.db.execute('SELECT id FROM vault').fetchone():
@@ -78,6 +79,8 @@ class Library:
             raise ValueError('Project 공간을 선택하세요.')
         parent = self.home / 'Project'
         parent.mkdir(exist_ok=True)
+        saved=self.db.execute("SELECT value FROM pc_setting WHERE key=?",('folder-name:'+pid,)).fetchone()
+        if saved:return parent / saved[0]
         slug = re.sub(r'[^\w가-힣 -]', '_', space[0])[:60].strip()
         return parent / (slug + '_' + pid[:8])
 

@@ -1,3 +1,4 @@
+from .document_view import MarkdownEditor, read_document
 import sys
 from datetime import datetime, timedelta, timezone
 from .journal_view import HistoryTree, JournalOverview
@@ -108,12 +109,21 @@ class Window(QMainWindow):
         self.tabs=QSplitter(Qt.Orientation.Horizontal)
         layout.addWidget(self.tabs)
         self.preview=QTextEdit();self.preview.setReadOnly(True)
-        self.tabs.addWidget(self.preview)
+        summary_panel=QWidget()
+        summary_layout=QVBoxLayout(summary_panel)
+        summary_layout.addWidget(self.preview)
+        formatted=QPushButton('기록 설명 · 서식과 원문 보기')
+        formatted.clicked.connect(self.read_description)
+        summary_layout.addWidget(formatted)
+        self.tabs.addWidget(summary_panel)
         panel=QWidget()
         evidence_layout=QVBoxLayout(panel)
         self.versions=QComboBox()
         self.evidence=QTextBrowser()
         evidence_layout.addWidget(QLabel('파일 변화  ·  비교할 버전'))
+        read=QPushButton('선택한 버전 원본 보기')
+        read.clicked.connect(self.read_version)
+        evidence_layout.addWidget(read)
         evidence_layout.addWidget(self.versions)
         evidence_layout.addWidget(self.evidence)
         self.version_notes=QTextBrowser()
@@ -547,8 +557,7 @@ class Window(QMainWindow):
         name_field=QLineEdit(title)
         fields.addWidget(name_field)
         fields.addWidget(QLabel('일지 본문'))
-        body_field=QTextEdit()
-        body_field.setPlainText(draft)
+        body_field=MarkdownEditor(draft)
         fields.addWidget(body_field)
         split.addWidget(editor)
         split.setSizes([330,600])
@@ -556,7 +565,7 @@ class Window(QMainWindow):
         name_field.textChanged.connect(lambda value:save.setEnabled(bool(value.strip())))
         if not dialog.exec():return
         name=name_field.text().strip()
-        body=body_field.toPlainText()
+        body=body_field.edit.toMarkdown()
         day=self.note_date.date().toString('yyyy-MM-dd')
         with self.lib.db:
             self.lib.db.execute('INSERT INTO pc_journal_entry(day,mode,title,body,records) VALUES (?,?,?,?,?)',(day,self.grouping.currentText(),name,body,json.dumps(ids)))
@@ -571,7 +580,7 @@ class Window(QMainWindow):
         choice,ok=QInputDialog.getItem(self,'저장한 작업 일지','읽을 일지',choices,0,False)
         if ok:
             row=rows[choices.index(choice)]
-            box=QMessageBox(self);box.setTextFormat(Qt.TextFormat.PlainText);box.setWindowTitle(row['title']);box.setText(row['body']);box.exec()
+            read_document(self,row['title'],row['body'])
 
     def set_activity_date(self,rid):
         from datetime import date
@@ -820,6 +829,28 @@ class Window(QMainWindow):
                 self.lib.db.execute('INSERT INTO pc_record_note VALUES (?,?)',(rid,body))
             self.display_version()
             self.statusBar().showMessage('선택한 버전에 메모를 남겼어요.')
+
+    def read_description(self):
+        ids=self.selected()
+        if not ids:return
+        row=self.lib.db.execute('SELECT title,body FROM record WHERE id=?',(ids[0],)).fetchone()
+        html=row['body'].lstrip().lower().startswith(('<!doctype html','<html','<p>','<h1','<h2','<div'))
+        read_document(self,row['title'],row['body'],html)
+
+    def read_version(self):
+        rid=self.versions.currentData()
+        if not rid:return
+        source=self.lib.source(rid)
+        path=Path(source['path'])
+        if path.suffix.lower() in ('.md','.markdown','.html','.htm','.txt','.py','.csv','.json','.js','.ts','.css','.sql'):
+            data=self.lib.version_bytes(source).decode('utf-8-sig',errors='replace')
+            if path.suffix.lower() not in ('.md','.markdown','.html','.htm'):
+                dialog=QDialog(self);dialog.setWindowTitle('저장한 원본 · '+path.name);dialog.resize(860,600)
+                text=QTextBrowser();text.setPlainText(data);QVBoxLayout(dialog).addWidget(text);dialog.exec()
+            else:read_document(self,'저장한 원본 · '+path.name,data,path.suffix.lower() in ('.html','.htm'))
+        else:
+            target,_=QFileDialog.getSaveFileName(self,'이 버전의 원본 저장',path.name)
+            if target:Path(target).write_bytes(self.lib.version_bytes(source))
 
     def display_version(self,*args):
         rid=self.versions.currentData()
