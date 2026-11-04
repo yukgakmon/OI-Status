@@ -4,7 +4,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt,QThread,Signal
 from PySide6.QtGui import QColor,QPen,QDesktopServices
 from PySide6.QtCore import QUrl
-from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QSplitter,QComboBox,QPushButton,QLineEdit,QTextBrowser,QTreeWidget,QTreeWidgetItem,QAbstractItemView,QGraphicsView,QGraphicsScene,QGraphicsItem,QMenu,QFileDialog,QInputDialog,QMessageBox,QListWidget)
+from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QSplitter,QComboBox,QPushButton,QLineEdit,QTextBrowser,QTreeWidget,QTreeWidgetItem,QAbstractItemView,QGraphicsView,QGraphicsScene,QGraphicsItem,QMenu,QFileDialog,QInputDialog,QMessageBox,QListWidget,QListWidgetItem,QLabel)
 from . import retrieval
 from .core import uid
 
@@ -21,10 +21,13 @@ class RetrievalPanel(QWidget):
         super().__init__();self.lib=lib;retrieval.initialize(lib);self.task=None;self.syncing=False
         self.sid='';self.state={'turns':[],'basket':[]};self.nodes={}
         outer=QVBoxLayout(self);bar=QHBoxLayout();outer.addLayout(bar)
-        self.sessions=QComboBox();bar.addWidget(self.sessions,1)
-        new=QPushButton('새 대화');new.clicked.connect(self.new);bar.addWidget(new)
-        self.sessions.currentIndexChanged.connect(self.load)
+        self.room_title=QLabel('자료찾기');bar.addWidget(self.room_title)
         split=QSplitter();outer.addWidget(split,1)
+        sidebar=QWidget();sl=QVBoxLayout(sidebar);split.addWidget(sidebar)
+        self.new_button=QPushButton('＋ 새 채팅');self.new_button.clicked.connect(self.new);sl.addWidget(self.new_button)
+        sl.addWidget(QLabel('보관된 자료찾기 대화'))
+        self.sessions=QListWidget();sl.addWidget(self.sessions)
+        self.sessions.currentRowChanged.connect(self.load)
         left=QWidget();ll=QVBoxLayout(left);split.addWidget(left)
         self.chat=QTextBrowser();ll.addWidget(self.chat)
         self.turns=QComboBox();self.turns.currentIndexChanged.connect(self.render_result);ll.addWidget(self.turns)
@@ -43,24 +46,33 @@ class RetrievalPanel(QWidget):
         remove=QPushButton('장바구니에서 제거');remove.clicked.connect(self.remove);rl.addWidget(remove)
         export=QPushButton('자료만 내보내기');export.clicked.connect(self.export);rl.addWidget(export)
         project=QPushButton('새 Project에 활용');project.clicked.connect(self.project);rl.addWidget(project)
-        split.setSizes([300,600,360]);self.reload_sessions();self.new()
+        split.setSizes([180,280,520,300]);self.reload_sessions()
+        if self.sessions.count():self.sessions.setCurrentRow(0)
+        else:self.new()
 
     def reload_sessions(self):
         self.sessions.blockSignals(True);self.sessions.clear()
-        for r in self.lib.db.execute('SELECT id,title FROM pc_search_session ORDER BY rowid DESC'):self.sessions.addItem(r['title'],r['id'])
+        for r in self.lib.db.execute('SELECT id,title FROM pc_search_session ORDER BY rowid DESC'):
+            item=QListWidgetItem(r['title']);item.setData(Qt.ItemDataRole.UserRole,r['id']);self.sessions.addItem(item)
         self.sessions.blockSignals(False)
+    def select_session(self,sid):
+        for i in range(self.sessions.count()):
+            if self.sessions.item(i).data(Qt.ItemDataRole.UserRole)==sid:self.sessions.setCurrentRow(i);return
     def new(self):
         if self.task and self.task.isRunning():return
-        self.sid=uid();self.state={'turns':[],'basket':[]};self.show_state()
+        self.sid=uid();self.state={'turns':[],'basket':[]};self.input.clear();self.persist();self.show_state();self.input.setFocus()
     def persist(self):
         title=next((t['text'][:60] for t in self.state['turns'] if t['role']=='user'),'새 대화')
         retrieval.save(self.lib,self.sid,title,self.state)
-        self.reload_sessions();self.sessions.blockSignals(True);self.sessions.setCurrentIndex(self.sessions.findData(self.sid));self.sessions.blockSignals(False)
+        self.reload_sessions();self.sessions.blockSignals(True);self.select_session(self.sid);self.sessions.blockSignals(False)
+        self.room_title.setText(title)
     def load(self):
         if self.task and self.task.isRunning():return
-        sid=self.sessions.currentData()
+        item=self.sessions.currentItem()
+        if item is None:return
+        sid=item.data(Qt.ItemDataRole.UserRole)
         row=self.lib.db.execute('SELECT payload FROM pc_search_session WHERE id=?',(sid,)).fetchone()
-        if row:self.sid=sid;self.state=json.loads(row[0]);self.show_state()
+        if row:self.sid=sid;self.state=json.loads(row[0]);self.input.clear();self.room_title.setText(item.text());self.show_state()
     def ask(self):
         text=self.input.text().strip()
         if not text or (self.task and self.task.isRunning()):return
@@ -69,8 +81,10 @@ class RetrievalPanel(QWidget):
             if QMessageBox.question(self,'Codex 자료찾기','Library의 기록과 원본을 Codex로 전달해 찾을까요?')!=QMessageBox.StandardButton.Yes:return
         self.state['turns'].append({'role':'user','text':text});self.persist();self.show_state();self.input.clear();self.send.setEnabled(False);self.sessions.setEnabled(False);self.send.setText('기록과 근거를 확인하고 있어요…')
         self.task=SearchTask(self.lib.home,list(self.state['turns']),self);self.task.done.connect(self.finished);self.task.start()
+        self.new_button.setEnabled(False)
     def finished(self,result,error):
         self.send.setEnabled(True);self.sessions.setEnabled(True);self.send.setText('자료 찾아줘')
+        self.new_button.setEnabled(True)
         self.state['turns'].append({'role':'assistant','text':error or result['answer'],'result':result or {'results':[]},'failed':bool(error)})
         self.persist();self.show_state()
     def show_state(self):
@@ -80,6 +94,7 @@ class RetrievalPanel(QWidget):
             if 'result' in t:self.turns.addItem(f'답변 {i//2+1} · '+t['text'][:25],i)
         self.turns.setCurrentIndex(self.turns.count()-1);self.turns.blockSignals(False);self.render_result();self.render_basket()
     def render_result(self):
+        self.current_record=None
         self.syncing=True;self.tree.clear();self.scene.clear();self.nodes={};self.content.clear()
         idx=self.turns.currentData();results=self.state['turns'][idx]['result']['results'] if idx is not None else []
         groups={};self.results={r['record_id']:r for r in results}

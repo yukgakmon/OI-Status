@@ -9,6 +9,28 @@ from oi_status_pc.core import Library
 from oi_status_pc.retrieval_view import RetrievalPanel
 
 class RetrievalUITest(unittest.TestCase):
+    def test_rooms_keep_separate_histories_and_restore_after_reopen(self):
+        app=QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            lib=Library(Path(tmp)/'vault')
+            try:
+                view=RetrievalPanel(lib)
+                first=view.sid
+                view.state['turns']=[{'role':'user','text':'토익 자료 찾아줘'}]
+                view.persist();view.new();second=view.sid
+                self.assertNotEqual(first,second)
+                self.assertEqual(view.state,{'turns':[],'basket':[]})
+                self.assertEqual(view.input.text(),'')
+                view.state['turns']=[{'role':'user','text':'개발 자료 찾아줘'}];view.persist()
+                view.select_session(first)
+                self.assertEqual([t['text'] for t in view.state['turns']],['토익 자료 찾아줘'])
+                view.close()
+                reopened=RetrievalPanel(lib);reopened.select_session(second)
+                self.assertEqual([t['text'] for t in reopened.state['turns']],['개발 자료 찾아줘'])
+                self.assertEqual(reopened.sessions.count(),2)
+                reopened.close()
+            finally:lib.db.close()
+
     def test_selection_restore_and_export_captured_version(self):
         app=QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory() as tmp:
@@ -26,7 +48,7 @@ class RetrievalUITest(unittest.TestCase):
                 view.scene.clearSelection();view.nodes[rid].setSelected(True)
                 self.assertEqual(view.selected(),[rid])
                 view.state['basket']=[rid];view.persist();sid=view.sid
-                view.new();view.sessions.setCurrentIndex(view.sessions.findData(sid));view.load()
+                view.new();view.select_session(sid);view.load()
                 self.assertEqual(view.state['basket'],[rid])
                 file.write_text('수집 이후 변경',encoding='utf-8')
                 out=root/'out';out.mkdir()
