@@ -202,6 +202,9 @@ class Window(QMainWindow):
         self.back_button.clicked.disconnect()
         self.back_button.clicked.connect(self.close_recent_detail)
         self.navigation.currentChanged.connect(self.switch_view)
+        from .retrieval_view import RetrievalPanel
+        self.retrieval=RetrievalPanel(self.lib)
+        layout.addWidget(self.retrieval,1)
         self.switch_view()
         self.reuse_button=QPushButton('선택 자료로 Project 시작')
         self.reuse_button.clicked.connect(self.reuse_records)
@@ -320,7 +323,18 @@ class Window(QMainWindow):
         for button in self.buttons[-4:]:
             button.setVisible(mode==1)
         self.refresh()
-        if mode==1:self.query.setFocus()
+        self.search_visibility()
+        if mode==1:self.retrieval.input.setFocus()
+
+    def search_visibility(self):
+        if not hasattr(self,'retrieval'):return
+        active=self.navigation.currentIndex()==1
+        self.retrieval.setVisible(active)
+        if active:
+            for widget in (self.desk,self.purpose,self.query,self.intent,self.spaces,self.space_info,self.project_card,self.link_card):widget.hide()
+            for name in ('reuse_button','download_button','folder_button'):
+                if hasattr(self,name):getattr(self,name).hide()
+            for button in self.buttons[-4:]:button.hide()
 
     def update_accept_button(self):
         if not hasattr(self,'accept_button'):
@@ -772,6 +786,7 @@ class Window(QMainWindow):
         self.project_card.setVisible(visible and mode==1)
         self.link_card.setVisible(bool(self.matches) and mode==1)
         self.update_accept_button()
+        self.search_visibility()
     def refresh_spaces(self):
         selected=self.spaces.currentData()
         self.spaces.blockSignals(True)
@@ -1077,6 +1092,8 @@ class Window(QMainWindow):
             try:self.lib.export(self.selected(),self.purpose.currentText()+' / '+self.intent.text(),path)
             except Exception as exc:QMessageBox.warning(self,'내보내기 실패',str(exc))
     def closeEvent(self,event):
+        if hasattr(self,'retrieval') and self.retrieval.task and self.retrieval.task.isRunning():
+            QMessageBox.information(self,'자료찾기 진행 중','검색이 끝난 뒤 닫아주세요.');event.ignore();return
         if self.worker and self.worker.isRunning():
             QMessageBox.information(self,'처리 중','현재 작업이 끝난 뒤 닫아주세요.');event.ignore();return
         self.lib.db.close();event.accept()

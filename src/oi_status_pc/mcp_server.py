@@ -125,6 +125,24 @@ def build_server(home, allowed_ids=None):
         'PDF는 페이지 이미지를 확인하세요. 이 서버는 읽기 전용이며 기록을 확정하지 않습니다.'))
 
     @server.tool()
+    async def search_context(query: str = '', offset: int = 0) -> dict:
+        """Search record text and PARA context; paginate with offset. Read originals separately."""
+        if offset < 0: raise ValueError('offset must be nonnegative')
+        db=library.connect()
+        try:
+            rows=[]
+            for r in db.execute('SELECT id,title,body FROM record WHERE state!=? ORDER BY created_at DESC',('hidden',)):
+                if allowed_ids is not None and r['id'] not in allowed_ids:continue
+                try:s=library.source(r['id'])
+                except (ValueError,PermissionError):continue
+                links=[dict(x) for x in db.execute("SELECT p.id,p.name,p.kind,p.grouping_criterion,l.reason,l.state FROM para_link l JOIN para_space p ON p.id=l.para_space_id WHERE l.record_id=? AND l.state!='rejected'",(r['id'],))]
+                topic=db.execute('SELECT name FROM pc_topic WHERE record_id=?',(r['id'],)).fetchone()
+                item=dict(r,links=links,topic=topic[0] if topic else '',commit=s['commit'],file_name=Path(s['path']).name)
+                if not query or query.casefold() in json.dumps(item,ensure_ascii=False).casefold():rows.append(item)
+            return {'records':rows[offset:offset+30],'total':len(rows),'next_offset':offset+30 if offset+30<len(rows) else None}
+        finally:db.close()
+
+    @server.tool()
     async def list_records(limit: int = 20) -> list[dict]:
         """Return captured record IDs, including baseline records."""
         if allowed_ids is not None:
