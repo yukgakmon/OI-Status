@@ -41,7 +41,7 @@ class Window(QMainWindow):
         super().__init__()
         self.lib=Library(home)
         self.worker=None
-        self.setWindowTitle('OI Status · Library / Supporter — 개발 프로토타입')
+        self.setWindowTitle('OI Status')
         self.resize(1050,720)
         widget=QWidget(); self.setCentralWidget(widget)
         layout=QVBoxLayout(widget)
@@ -64,6 +64,7 @@ class Window(QMainWindow):
                 review.setShortcut('Ctrl+Shift+J')
                 self.addAction(review)
                 control.setText('지금 AI로 정리  Ctrl+Shift+J')
+                control.hide()
                 continue
             settings.addAction(control.text(),control.click)
             control.hide()
@@ -92,7 +93,7 @@ class Window(QMainWindow):
         self.overview.read_entries=self.read_entries
         settings.addAction('저장한 작업 일지',self.read_entries)
         layout.addWidget(self.overview,1)
-        self.back_button=QPushButton('‹ 작업 일지로 돌아가기')
+        self.back_button=QPushButton('닫기')
         self.back_button.clicked.connect(self.switch_view)
         layout.addWidget(self.back_button)
         self.journal_detail=False
@@ -181,6 +182,26 @@ class Window(QMainWindow):
         self.journal.edit.textChanged.connect(self.save_note)
         self.note_date.dateChanged.connect(self.load_note)
         layout.addWidget(self.journal)
+        self.journal_dialog=QDialog(self)
+        self.journal_dialog.setWindowTitle('일지')
+        self.journal_dialog.resize(800,600)
+        journal_layout=QVBoxLayout(self.journal_dialog)
+        journal_layout.addWidget(self.note_date)
+        journal_layout.addWidget(self.journal,1)
+        self.journal.setMaximumHeight(16777215)
+        saved_button=QPushButton('저장한 작업 일지')
+        saved_button.clicked.connect(self.read_entries)
+        journal_layout.addWidget(saved_button)
+        compose_button=QPushButton('최근 변화로 일지 만들기')
+        compose_button.clicked.connect(lambda:self.compose_entry('작업 일지',list(getattr(self,'journal_bodies',{}))))
+        journal_layout.addWidget(compose_button)
+        tools_row=QHBoxLayout()
+        layout.insertLayout(1,tools_row)
+        tools_row.addStretch()
+        for title,action in [('작업 이력',self.show_history),('일지',self.show_journal)]:
+            button=QPushButton(title)
+            button.clicked.connect(action)
+            tools_row.addWidget(button)
         self.graph=ParaGraph(self.lib,self)
         layout.addWidget(self.graph,1)
         self.desk=QSplitter(Qt.Orientation.Horizontal)
@@ -193,7 +214,12 @@ class Window(QMainWindow):
         inspection=QVBoxLayout(self.inspector)
         for part in (self.back_button,self.items,self.tabs,self.question_label,self.answer_row,self.accept_button,self.change_link_button):
             inspection.addWidget(part,1 if part is self.tabs else 0)
-        self.desk.addWidget(self.inspector)
+        self.detail_dialog=QDialog(self)
+        self.detail_dialog.setWindowTitle('작업의 변화와 맥락')
+        self.detail_dialog.resize(1120,760)
+        self.detail_dialog.setWindowModality(Qt.WindowModality.WindowModal)
+        QVBoxLayout(self.detail_dialog).addWidget(self.inspector)
+        self.overview.show_home=self.show_recent_home
         self.desk.setSizes([280,510,420])
         self.desk.setStretchFactor(1,2)
         self.resize(1280,800)
@@ -225,6 +251,13 @@ class Window(QMainWindow):
         first=self.lib.db.execute("DELETE FROM pc_setting WHERE key='first_capture'").rowcount
         self.lib.db.commit()
         QTimer.singleShot(0,self.startup if login_capture or first else self.resume_pending)
+
+    def show_journal(self):
+        self.note_date.show()
+        self.journal.show()
+        self.journal_dialog.show()
+        self.journal_dialog.raise_()
+        self.journal_dialog.activateWindow()
 
     def load_note(self, day):
         self.note_key='journal:'+day.toString('yyyy-MM-dd')
@@ -274,37 +307,43 @@ class Window(QMainWindow):
         except OSError as exc:
             QMessageBox.warning(self,name,str(exc))
 
+    def show_recent_home(self):
+        self.timeline_panel.hide()
+        self.overview.show()
+
     def close_recent_detail(self):
-        self.inspector.hide()
+        self.detail_dialog.close()
         self.journal_detail=False
 
     def open_journal_records(self, ids):
         self.journal_detail=True
-        self.inspector.show()
-        self.back_button.show()
-        self.items.setVisible(len(ids)>1)
-        self.tabs.show()
-        self.journal.hide()
-        self.note_date.hide()
-        self.change_link_button.show()
-        self.accept_button.show()
         self.items.clearSelection()
+        present={self.items.item(i).data(256) for i in range(self.items.count())}
+        for rid in ids:
+            if rid not in present:
+                row=self.lib.db.execute('SELECT title FROM record WHERE id=?',(rid,)).fetchone()
+                if row:
+                    item=QListWidgetItem(row[0]);item.setData(256,rid);self.items.addItem(item)
         first=None
         for index in range(self.items.count()):
-            item=self.items.item(index)
-            match=item.data(256) in ids
+            item=self.items.item(index);match=item.data(256) in ids
             item.setHidden(not match)
             if match and first is None:first=item
         if first:
-            self.items.setCurrentItem(first)
-            self.detail()
+            self.items.setCurrentItem(first);self.detail()
+        self.inspector.show();self.back_button.show()
+        self.items.setVisible(len(ids)>1)
+        self.tabs.setOrientation(Qt.Orientation.Horizontal)
+        self.tabs.show();self.tabs.setSizes([300,760])
+        self.change_link_button.show();self.accept_button.show()
+        self.detail_dialog.show();self.detail_dialog.raise_();self.detail_dialog.activateWindow()
 
     def switch_view(self,*args):
         self.journal_detail=False
         mode=self.navigation.currentIndex()
         self.desk.setVisible(mode!=2)
-        self.timeline_panel.setVisible(mode==0)
-        self.inspector.setVisible(mode==1)
+        self.timeline_panel.hide()
+        self.detail_dialog.close()
         self.tabs.setOrientation(Qt.Orientation.Vertical if mode==0 else Qt.Orientation.Horizontal)
         for widget in (self.purpose,self.query,self.intent,self.spaces,self.space_info):
             widget.setVisible(mode==1)
@@ -312,8 +351,6 @@ class Window(QMainWindow):
             self.reuse_button.setVisible(mode==1)
             self.download_button.setVisible(mode==1)
             self.folder_button.setVisible(mode==1)
-        self.note_date.setVisible(mode==0 and self.grouping.currentIndex()!=2)
-        self.journal.setVisible(mode==0 and self.grouping.currentIndex()!=2)
         self.accept_button.setVisible(mode==0)
         self.change_link_button.setVisible(mode==0)
         self.update_accept_button()
@@ -552,8 +589,6 @@ class Window(QMainWindow):
     def compose_entry(self,title,ids):
         if not ids:return
         draft='\n'.join('• '+self.journal_bodies[rid] for rid in ids)
-        if self.grouping.currentIndex()==1 and self.journal.edit.toPlainText().strip():
-            draft+='\n\n'+self.journal.edit.toPlainText().strip()
         dialog=QDialog(self)
         dialog.setWindowTitle('작업 일지 작성')
         dialog.resize(940,590)
@@ -583,7 +618,7 @@ class Window(QMainWindow):
         body=body_field.edit.toPlainText()
         day=self.note_date.date().toString('yyyy-MM-dd')
         with self.lib.db:
-            self.lib.db.execute('INSERT INTO pc_journal_entry(day,mode,title,body,records) VALUES (?,?,?,?,?)',(day,self.grouping.currentText(),name,body,json.dumps(ids)))
+            self.lib.db.execute('INSERT INTO pc_journal_entry(day,mode,title,body,records) VALUES (?,?,?,?,?)',(day,'최근 변화',name,body,json.dumps(ids)))
         self.refresh()
         self.statusBar().showMessage('작업 일지를 저장했어요.')
 
@@ -611,35 +646,7 @@ class Window(QMainWindow):
 
     def capture_period(self):
         captures=self.lib.db.execute("SELECT id,started_at,trigger_kind FROM git_capture WHERE state='committed' ORDER BY started_at DESC,rowid DESC").fetchall()
-        current=self.period.currentItem()
-        chosen=current.data(256) if current else None
-        self.period.blockSignals(True)
-        self.period.clear()
-        self.period.addItem('프로젝트별 최근 변화')
-        for i,row in enumerate(captures):
-            end=datetime.fromisoformat(row['started_at']).astimezone().strftime('%Y-%m-%d %H:%M:%S')
-            if i+1<len(captures):
-                start=datetime.fromisoformat(captures[i+1]['started_at']).astimezone().strftime('%Y-%m-%d %H:%M:%S')
-                caption=f'{start} → {end}'
-            else:
-                caption='최초 수집 · '+end
-            trigger='직접 저장' if row['trigger_kind']=='manual' else '시작 시 수집'
-            item=QListWidgetItem('●   '+end+'    '+trigger)
-            item.setToolTip(caption)
-            item.setData(256,row['id'])
-            self.period.addItem(item)
-        index=next((i+1 for i,row in enumerate(captures) if row['id']==chosen),0)
-        self.period.setCurrentRow(index)
-        self.period.blockSignals(False)
-        selected=captures[index-1:index] if index else captures
-        if not index and self.grouping.currentIndex()==0:
-            starts=[i for i,r in enumerate(captures) if r['trigger_kind']=='startup']
-            if len(starts)>1:selected=captures[:starts[1]]
-        used=set()
-        if not index and self.grouping.currentIndex()==1:
-            for row in self.lib.db.execute("SELECT records FROM pc_journal_entry WHERE mode='하루 일지'"):
-                used.update(json.loads(row[0]))
-        dates=dict(self.lib.db.execute("SELECT key,value FROM pc_setting WHERE key LIKE 'activity_day:%'"))
+        selected=captures[:1]
         self.journal_times={}
         self.overview.file_names={}
         self.overview.file_paths={}
@@ -648,12 +655,9 @@ class Window(QMainWindow):
             rows=self.lib.db.execute("""SELECT re.record_id,ge.repo_path FROM record_evidence re
                 JOIN git_capture_event ge ON ge.activity_event_id=re.activity_event_id WHERE ge.git_capture_id=?""",(capture['id'],))
             for row in rows:
-                if row[0] in used:continue
                 self.overview.file_names[row[0]]=Path(row[1]).name
                 self.overview.file_paths[row[0]]=row[1]
-                day=dates.get('activity_day:'+row[0])
-                day_label=(stamp-timedelta(hours=5)).strftime('%m/%d')
-                caption=('활동 '+day if day else '일지 '+day_label)+' · 수집 '+stamp.strftime('%m/%d %H:%M')
+                caption=stamp.strftime('%m/%d %H:%M')
                 self.journal_times[row[0]]=(capture['id'],caption)
         return set(self.journal_times)
 
@@ -724,9 +728,14 @@ class Window(QMainWindow):
                 contexts.setdefault(rid, []).append((name, state))
         topics=dict(self.lib.db.execute('SELECT record_id,name FROM pc_topic'))
         self.overview.topics=topics
-        self.period.setVisible(mode==0 and self.grouping.currentIndex()!=2)
-        self.grouping.setVisible(mode==0)
+        self.period.hide()
+        self.grouping.hide()
         period_ids=self.capture_period() if mode==0 else set()
+        self.overview.record_titles={r['id']:r['title'] for r in self.lib.search('')}
+        for rid in questions:
+            if rid not in self.overview.file_names:
+                try:self.overview.file_names[rid]=Path(self.lib.source(rid)['path']).name
+                except (KeyError,TypeError):self.overview.file_names[rid]='이전 작업'
         bodies={}
         for record in self.lib.search(self.query.text() if mode==1 else ""):
             if mode==0 and record['id'] not in period_ids:
@@ -771,10 +780,8 @@ class Window(QMainWindow):
                 self.items.addItem(item)
         self.journal_detail=False
         self.back_button.hide()
-        self.inspector.setVisible(mode==1)
+        self.detail_dialog.close()
         self.overview.setVisible(mode==0)
-        self.note_date.setVisible(mode==0 and self.grouping.currentIndex()!=2)
-        self.journal.setVisible(mode==0 and self.grouping.currentIndex()!=2)
         self.items.setVisible(mode==1)
         self.tabs.setVisible(mode==1)
         self.change_link_button.hide()
@@ -782,7 +789,7 @@ class Window(QMainWindow):
         if mode==0:
             proposed={(rid,name) for rid,links in contexts.items() for name,state in links if state=='proposed'}
             self.journal_bodies=bodies
-            self.overview.render(groups,bodies,questions,proposed,self.journal_times,self.grouping.currentIndex())
+            self.overview.render(groups,bodies,questions,proposed,self.journal_times,0)
         self.project_card.setVisible(visible and mode==1)
         self.link_card.setVisible(bool(self.matches) and mode==1)
         self.update_accept_button()
@@ -1000,26 +1007,7 @@ class Window(QMainWindow):
         q=self.lib.db.execute("SELECT * FROM context_question WHERE record_id=? AND state='open' ORDER BY rowid DESC LIMIT 1",(rid,)).fetchone()
         if not q:return
         self.open_journal_records(ids)
-        dialog=QDialog(self)
-        dialog.setWindowTitle('변화를 보고 답하기')
-        dialog.resize(1000,650)
-        layout=QVBoxLayout(dialog)
-        layout.addWidget(QLabel('파일 변화  ·  '+self.overview.file_names.get(rid,'기록')))
-        evidence=QTextBrowser()
-        evidence.setHtml(self.evidence.toHtml())
-        layout.addWidget(evidence,3)
-        prompt=QLabel(q['question'])
-        prompt.setTextFormat(Qt.TextFormat.PlainText)
-        prompt.setWordWrap(True)
-        prompt.setStyleSheet('background:#e4f1eb;color:#174a39;padding:10px;font-weight:bold')
-        layout.addWidget(prompt)
-        answer=QTextEdit()
-        answer.setPlaceholderText('이때 어떤 생각으로 바꿨는지 적어주세요.')
-        layout.addWidget(answer,1)
-        save=self.dialog_actions(dialog,layout,'답변 저장')
-        save.setEnabled(False)
-        answer.textChanged.connect(lambda:save.setEnabled(bool(answer.toPlainText().strip())))
-        if dialog.exec():self.save_context_answer(q,answer.toPlainText().strip())
+        self.answer_input.setFocus()
 
     def answer(self):
         if not self.selected():return
