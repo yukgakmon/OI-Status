@@ -728,9 +728,22 @@ class Window(QMainWindow):
                 contexts.setdefault(rid, []).append((name, state))
         topics=dict(self.lib.db.execute('SELECT record_id,name FROM pc_topic'))
         self.overview.topics=topics
+        period_ids=self.capture_period() if mode==0 else set()
+        work_units={}
+        for rid,project_name in self.lib.db.execute("""SELECT l.record_id,p.name FROM para_link l
+            JOIN para_space p ON p.id=l.para_space_id WHERE p.kind='Project' AND l.state IN ('confirmed','proposed')"""):
+            try:commit=self.lib.source(rid)['commit']
+            except (KeyError,TypeError):continue
+            key=(commit,topics.get(rid) or rid)
+            all_units,recent_units=work_units.setdefault(project_name,(set(),set()))
+            all_units.add(key)
+            if rid in period_ids:recent_units.add(key)
+        self.overview.work_units={name:(len(total),len(recent)) for name,(total,recent) in work_units.items()}
+        has_categories=self.lib.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pc_record_category'").fetchone()
+        self.overview.categories=dict(self.lib.db.execute('SELECT record_id,category FROM pc_record_category')) if has_categories else {}
+
         self.period.hide()
         self.grouping.hide()
-        period_ids=self.capture_period() if mode==0 else set()
         self.overview.record_titles={r['id']:r['title'] for r in self.lib.search('')}
         for rid in questions:
             if rid not in self.overview.file_names:

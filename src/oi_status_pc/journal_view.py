@@ -78,6 +78,11 @@ class JournalOverview(QScrollArea):
             box=QVBoxLayout(card);box.setContentsMargins(18,16,18,16);box.setSpacing(10)
             heading=label(name);heading.setStyleSheet('font-size:18px;font-weight:bold')
             box.addWidget(heading)
+            total,recent=getattr(self,'work_units',{}).get(name,(0,0))
+            if total:
+                change=label(f'작업 변화 {total}개  ·  이번 수집 +{recent}개')
+                change.setStyleSheet('color:#28765d;font-size:13px;font-weight:600')
+                box.addWidget(change)
             categories=getattr(self,'categories',{})
             badges=list(dict.fromkeys(categories.get(rid,'') for rid in ids if categories.get(rid,'')))
             style=getattr(self,'variant',0)
