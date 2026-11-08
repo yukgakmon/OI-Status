@@ -354,7 +354,7 @@ class Window(QMainWindow):
         self.accept_button.setVisible(mode==0)
         self.change_link_button.setVisible(mode==0)
         self.update_accept_button()
-        self.graph.setVisible(mode==2)
+        if mode!=2:self.graph.hide()
         self.items.setVisible(mode!=2)
         self.tabs.setVisible(mode!=2)
         for button in self.buttons[-4:]:
@@ -704,7 +704,13 @@ class Window(QMainWindow):
             self.link_reason.setText('기존 Project에 연결할 후보\n'+'\n'.join(names.get(m['record_id'],'기록 변경됨')+' · '+m['reason'] for m in self.matches))
         self.items.clear()
         mode=self.navigation.currentIndex()
-        if mode==2:self.graph.reload()
+        if mode==2:
+            self.graph.hide()
+            self.graph.setUpdatesEnabled(False)
+            try:self.graph.reload()
+            finally:
+                self.graph.setUpdatesEnabled(True)
+                self.graph.show()
         self.project_card.setVisible(visible and mode==0)
         self.link_card.setVisible(bool(self.matches) and mode==0)
         space_id=self.spaces.currentData() if mode==1 else None
