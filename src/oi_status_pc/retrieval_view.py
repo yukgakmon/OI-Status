@@ -2,7 +2,7 @@ import json
 from html import escape
 from pathlib import Path
 from PySide6.QtCore import Qt,QThread,Signal
-from PySide6.QtGui import QColor,QPen,QDesktopServices
+from PySide6.QtGui import QColor,QPen,QDesktopServices,QShortcut,QKeySequence,QFont
 from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QSplitter,QComboBox,QPushButton,QLineEdit,QTextBrowser,QTreeWidget,QTreeWidgetItem,QAbstractItemView,QGraphicsView,QGraphicsScene,QGraphicsItem,QMenu,QFileDialog,QInputDialog,QMessageBox,QListWidget,QListWidgetItem,QLabel)
 from . import retrieval
@@ -16,9 +16,22 @@ class SearchTask(QThread):
         try:self.done.emit(retrieval.retrieve(self.home,self.history),'')
         except Exception as exc:self.done.emit(None,str(exc))
 
+class SearchGraph(QGraphicsView):
+    opened=Signal(str)
+    def mouseDoubleClickEvent(self,event):
+        item=self.itemAt(event.position().toPoint())
+        while item and not item.data(0):item=item.parentItem()
+        if item and item.data(0):self.opened.emit(item.data(0))
+        super().mouseDoubleClickEvent(event)
+    def wheelEvent(self,event):
+        factor=1.15 if event.angleDelta().y()>0 else 1/1.15
+        if .15 < self.transform().m11()*factor < 4:self.scale(factor,factor)
+        event.accept()
+
 class RetrievalPanel(QWidget):
     def __init__(self,lib):
         super().__init__();self.lib=lib;retrieval.initialize(lib);self.task=None;self.syncing=False
+        self.setFont(QFont('Malgun Gothic',10))
         self.sid='';self.state={'turns':[],'basket':[]};self.nodes={}
         outer=QVBoxLayout(self);bar=QHBoxLayout();outer.addLayout(bar)
         self.room_title=QLabel('자료찾기');bar.addWidget(self.room_title)
@@ -34,7 +47,7 @@ class RetrievalPanel(QWidget):
         self.input=QLineEdit();self.input.setPlaceholderText('어떤 자료가 필요한가요?');self.input.returnPressed.connect(self.ask);ll.addWidget(self.input)
         self.send=QPushButton('자료 찾아줘');self.send.clicked.connect(self.ask);ll.addWidget(self.send)
         middle=QSplitter(Qt.Orientation.Vertical);split.addWidget(middle)
-        self.scene=QGraphicsScene();self.graph=QGraphicsView(self.scene);self.graph.setBackgroundBrush(QColor('#202027'));self.graph.setDragMode(QGraphicsView.DragMode.RubberBandDrag);middle.addWidget(self.graph)
+        self.scene=QGraphicsScene();self.graph=SearchGraph(self.scene);self.graph.setBackgroundBrush(QColor('#202027'));self.graph.setDragMode(QGraphicsView.DragMode.ScrollHandDrag);middle.addWidget(self.graph)
         self.tree=QTreeWidget();self.tree.setHeaderLabels(['이번 요청의 자료','추천 근거']);self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection);middle.addWidget(self.tree)
         middle.setSizes([700,300])
         middle.setStretchFactor(0,1)
@@ -49,9 +62,32 @@ class RetrievalPanel(QWidget):
         remove=QPushButton('장바구니에서 제거');remove.clicked.connect(self.remove);rl.addWidget(remove)
         export=QPushButton('자료만 내보내기');export.clicked.connect(self.export);rl.addWidget(export)
         project=QPushButton('새 Project에 활용');project.clicked.connect(self.project);rl.addWidget(project)
-        split.setSizes([180,280,520,300]);self.reload_sessions()
+        self.mode=QPushButton('이동 모드');self.mode.setCheckable(True);self.mode.toggled.connect(self.set_selection_mode);bar.addWidget(self.mode)
+        self.mode.setToolTip('Ctrl+Shift+E · 이동 / 내보내기 선택 모드 전환')
+        shortcut=QShortcut(QKeySequence('Ctrl+Shift+E'),self);shortcut.activated.connect(self.mode.toggle)
+        for title,panel in [('대화 목록',sidebar),('자료 목록',self.tree),('자료 상세·선택 자료',right)]:
+            button=QPushButton(title);button.setCheckable(True);button.toggled.connect(panel.setVisible);bar.addWidget(button);panel.hide()
+        self.detail_panel=right
+        self.graph.opened.connect(self.show_detail)
+        fresh=QPushButton('＋ 새 채팅');fresh.clicked.connect(self.new);bar.addWidget(fresh)
+        self.graph.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
+        self.set_selection_mode(False)
+        split.setSizes([180,330,800,300]);self.reload_sessions()
         if self.sessions.count():self.sessions.setCurrentRow(0)
         else:self.new()
+
+    def set_selection_mode(self,enabled):
+        self.mode.setText('내보내기 선택 모드' if enabled else '이동 모드')
+        self.graph.setDragMode(QGraphicsView.DragMode.RubberBandDrag if enabled else QGraphicsView.DragMode.ScrollHandDrag)
+        self.graph.setToolTip('드래그로 범위 선택 · Ctrl+클릭으로 추가 선택 · 우클릭으로 담기' if enabled else '드래그로 이동 · 휠로 확대 · 파일을 두 번 눌러 상세 보기')
+
+    def show_detail(self,rid):
+        self.preview(rid)
+        from PySide6.QtWidgets import QDialog
+        dialog=QDialog(self);dialog.setWindowTitle('자료 상세');dialog.resize(850,650)
+        layout=QVBoxLayout(dialog);content=QTextBrowser();content.setHtml(self.content.toHtml());layout.addWidget(content)
+        original=QPushButton('원본 열기');original.clicked.connect(self.open_original);layout.addWidget(original)
+        dialog.exec()
 
     def reload_sessions(self):
         self.sessions.blockSignals(True);self.sessions.clear()
@@ -109,7 +145,7 @@ class RetrievalPanel(QWidget):
                 places.update(x[0] for x in self.lib.db.execute("SELECT p.name FROM para_link l JOIN para_space p ON p.id=l.para_space_id WHERE l.record_id=? AND l.state!='rejected'",(row['record_id'],)))
             context=self.scene.addText('Library 연결: '+(', '.join(sorted(places)) or '미연결'))
             context.setDefaultTextColor(QColor('#aaaabb'));context.setPos(0,y);y+=35
-            parent=QTreeWidgetItem(self.tree,[group,'이번 요청에 맞춘 묶음'])
+            parent=QTreeWidgetItem(self.tree,[group,'기존 Library 연결'])
             heading=self.scene.addText(group);heading.setDefaultTextColor(QColor('#b7e9d5'));heading.setPos(0,y)
             for row in rows:
                 rid=row['record_id'];record=self.lib.db.execute('SELECT title FROM record WHERE id=?',(rid,)).fetchone()
@@ -120,6 +156,7 @@ class RetrievalPanel(QWidget):
                 label=self.scene.addText(title[:38]);label.setDefaultTextColor(QColor('white'));label.setPos(245,y);label.setParentItem(dot);label.setPos(25,-8);y+=55
             y+=30
         self.tree.expandAll();self.tree.resizeColumnToContents(0);self.syncing=False
+        if self.nodes:self.graph.fitInView(self.scene.itemsBoundingRect().adjusted(-30,-30,30,30),Qt.AspectRatioMode.KeepAspectRatio)
     def selected(self):return [i.data(0,Qt.ItemDataRole.UserRole) for i in self.tree.selectedItems() if i.data(0,Qt.ItemDataRole.UserRole)]
     def tree_selection(self):
         if self.syncing:return
@@ -140,6 +177,7 @@ class RetrievalPanel(QWidget):
         if item and not item.isSelected():self.tree.clearSelection();item.setSelected(True)
         self.menu(self.tree.viewport().mapToGlobal(pos))
     def graph_menu(self,pos):
+        if not self.mode.isChecked():return
         item=self.graph.itemAt(pos)
         while item and not item.data(0):item=item.parentItem()
         if item and not item.isSelected():self.scene.clearSelection();item.setSelected(True)

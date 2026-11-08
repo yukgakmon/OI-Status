@@ -2,7 +2,7 @@
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor,QPen
 from PySide6.QtWidgets import (QAbstractItemView, QListWidget, QListWidgetItem, QTreeWidget, QTreeWidgetItem, QFrame, QHBoxLayout, QLabel, QPushButton,
-                               QScrollArea, QVBoxLayout, QWidget)
+                               QScrollArea, QVBoxLayout, QWidget,QComboBox)
 
 
 def label(text):
@@ -34,20 +34,25 @@ class JournalOverview(QScrollArea):
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setStyleSheet("""
             QScrollArea {background:#f2f5f3;border:0}
-            QFrame#projectCard {background:#ffffff;border:1px solid #d9e5de;border-radius:8px}
-            QPushButton {text-align:left;padding:5px 7px}
+            QFrame#projectCard {background:#ffffff;border:1px solid #d9e5de;border-radius:14px}
+            QPushButton {text-align:left;padding:10px 14px;border:1px solid #cfe2d8;border-radius:8px;background:#f5faf7;color:#174735;font-weight:600} QPushButton:hover {background:#e3f1e9}
             QPushButton#projectName {background:#e2f1ea;color:#174735;border:0;border-radius:4px;font-weight:bold}
         """)
 
     def render(self, groups, bodies, questions, proposals, times=None, mode=0, limit=4):
         page = QWidget()
-        page.setMaximumWidth(1040)
+        page.setMaximumWidth(850)
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(32, 24, 32, 24)
-        layout.setSpacing(18)
+        layout.setContentsMargins(28, 32, 28, 32)
+        layout.setSpacing(22)
         title=label('최근 작업')
         title.setStyleSheet('font-size:24px;font-weight:bold')
         layout.addWidget(title)
+        variant=QComboBox();variant.addItems(['카테고리','기록 제목','카테고리 + 기록 제목','소주제 + 카테고리'])
+        variant.setCurrentIndex(getattr(self,'variant',0));layout.addWidget(variant)
+        def change_variant(index):
+            self.variant=index;self.render(groups,bodies,questions,proposals,times,mode,limit)
+        variant.currentIndexChanged.connect(change_variant)
         waiting=list(questions)
         if waiting:
             layout.addWidget(label(f'내가 보태면 되는 맥락 · {len(waiting)}건'))
@@ -60,7 +65,9 @@ class JournalOverview(QScrollArea):
                 layout.addWidget(card)
             if len(waiting)>3:
                 self.action(layout,f'나머지 질문 {len(waiting)-3}건',waiting[3:],self.open_questions)
-        layout.addWidget(label('가장 최근에 정리한 작업'))
+        section=label('이번에 달라진 일')
+        section.setStyleSheet('font-size:16px;font-weight:600;color:#537064')
+        layout.addWidget(section)
         rank={rid:i for i,rid in enumerate(bodies)}
         projects=sorted(((name,records) for name,records in groups.items()
                          if records and name!='내 답변 필요'),
@@ -71,9 +78,17 @@ class JournalOverview(QScrollArea):
             box=QVBoxLayout(card);box.setContentsMargins(18,16,18,16);box.setSpacing(10)
             heading=label(name);heading.setStyleSheet('font-size:18px;font-weight:bold')
             box.addWidget(heading)
-            titles=list(dict.fromkeys(getattr(self,'record_titles',{}).get(rid,'') for rid in ids))
-            summary=' · '.join(t for t in titles[:2] if t)
-            box.addWidget(label(summary[:140]+('…' if len(summary)>140 else '')))
+            categories=getattr(self,'categories',{})
+            badges=list(dict.fromkeys(categories.get(rid,'') for rid in ids if categories.get(rid,'')))
+            style=getattr(self,'variant',0)
+            rows=[]
+            for rid,title in records:
+                category=categories.get(rid,'') or '변화 확인'
+                topic=getattr(self,'topics',{}).get(rid,'')
+                text=category if style==0 else title if style==1 else category+' · '+title if style==2 else (topic+' · ' if topic else '')+category
+                if text not in rows:rows.append(text)
+            for text in rows[:5]:box.addWidget(label('• '+text))
+            if len(rows)>5:box.addWidget(label(f'외 {len(rows)-5}개 변화'))
             files={self.file_paths.get(rid,rid) for rid in ids}
             button=QPushButton(f'관련 파일 {len(files)}개 · 작업 흐름 보기')
             def open_timeline(checked=False,n=name,items=tuple(ids)):
