@@ -1,6 +1,6 @@
 """Project journal shown before the individual evidence records."""
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor,QPen
+from PySide6.QtCore import Qt,QPointF,QRectF
+from PySide6.QtGui import QColor,QPen,QPainter,QPolygonF,QFont
 from PySide6.QtWidgets import (QAbstractItemView, QListWidget, QListWidgetItem, QTreeWidget, QTreeWidgetItem, QFrame, QHBoxLayout, QLabel, QPushButton,
                                QScrollArea, QVBoxLayout, QWidget,QComboBox)
 
@@ -10,6 +10,41 @@ def label(text):
     result.setTextFormat(Qt.TextFormat.PlainText)
     result.setWordWrap(True)
     return result
+
+
+CHANGE_CATEGORIES = ('자료 확보','탐색·해석','방향·결정','실행·산출','검토·피드백','재활용')
+
+
+class ChangeTiles(QWidget):
+    def __init__(self, counts):
+        super().__init__()
+        self.counts=counts
+        self.setMinimumHeight(204)
+        self.setToolTip('같은 저장 시점·소주제의 파일을 한 작업으로 셉니다. 한 작업이 여러 분류에 포함될 수 있습니다.')
+
+    def paintEvent(self,event):
+        painter=QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        gap=8
+        width=min(190,(self.width()-gap*4)/3)
+        height=92
+        left=(self.width()-(width*3+gap*2))/2
+        for index,name in enumerate(CHANGE_CATEGORIES):
+            total,recent=self.counts.get(name,(0,0))
+            x=left+(index%3)*(width+gap)
+            y=4+(index//3)*(height+gap)
+            polygon=QPolygonF([QPointF(x+14,y),QPointF(x+width-14,y),QPointF(x+width,y+height/2),
+                               QPointF(x+width-14,y+height),QPointF(x+14,y+height),QPointF(x,y+height/2)])
+            painter.setPen(QPen(QColor('#58a985' if recent else '#d4dfd8'),1.5))
+            painter.setBrush(QColor('#e0f3e8' if recent else '#f4f7f5'))
+            painter.drawPolygon(polygon)
+            painter.setPen(QColor('#174735' if recent else '#6a7770'))
+            painter.setFont(QFont('Malgun Gothic',9,QFont.Weight.DemiBold))
+            painter.drawText(QRectF(x+9,y+13,width-18,29),Qt.AlignmentFlag.AlignCenter,name)
+            painter.setFont(QFont('Malgun Gothic',11,QFont.Weight.Bold))
+            painter.drawText(QRectF(x+9,y+43,width-18,25),Qt.AlignmentFlag.AlignCenter,f'+{recent}' if recent else '—')
+            painter.setFont(QFont('Malgun Gothic',8))
+            painter.drawText(QRectF(x+9,y+69,width-18,17),Qt.AlignmentFlag.AlignCenter,f'누적 {total}')
 
 
 class HistoryTree(QTreeWidget):
@@ -83,6 +118,7 @@ class JournalOverview(QScrollArea):
                 change=label(f'작업 변화 {total}개  ·  이번 수집 +{recent}개')
                 change.setStyleSheet('color:#28765d;font-size:13px;font-weight:600')
                 box.addWidget(change)
+            box.addWidget(ChangeTiles(getattr(self,'category_units',{}).get(name,{})))
             categories=getattr(self,'categories',{})
             badges=list(dict.fromkeys(categories.get(rid,'') for rid in ids if categories.get(rid,'')))
             style=getattr(self,'variant',0)

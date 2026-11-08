@@ -730,6 +730,8 @@ class Window(QMainWindow):
         self.overview.topics=topics
         period_ids=self.capture_period() if mode==0 else set()
         work_units={}
+        category_units={}
+        categories=dict(self.lib.db.execute('SELECT record_id,category FROM pc_record_category')) if self.lib.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pc_record_category'").fetchone() else {}
         for rid,project_name in self.lib.db.execute("""SELECT l.record_id,p.name FROM para_link l
             JOIN para_space p ON p.id=l.para_space_id WHERE p.kind='Project' AND l.state IN ('confirmed','proposed')"""):
             try:commit=self.lib.source(rid)['commit']
@@ -738,9 +740,14 @@ class Window(QMainWindow):
             all_units,recent_units=work_units.setdefault(project_name,(set(),set()))
             all_units.add(key)
             if rid in period_ids:recent_units.add(key)
+            category=categories.get(rid)
+            if category:
+                category_total,category_recent=category_units.setdefault(project_name,{}).setdefault(category,(set(),set()))
+                category_total.add(key)
+                if rid in period_ids:category_recent.add(key)
         self.overview.work_units={name:(len(total),len(recent)) for name,(total,recent) in work_units.items()}
-        has_categories=self.lib.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pc_record_category'").fetchone()
-        self.overview.categories=dict(self.lib.db.execute('SELECT record_id,category FROM pc_record_category')) if has_categories else {}
+        self.overview.category_units={name:{category:(len(total),len(recent)) for category,(total,recent) in values.items()} for name,values in category_units.items()}
+        self.overview.categories=categories
 
         self.period.hide()
         self.grouping.hide()
