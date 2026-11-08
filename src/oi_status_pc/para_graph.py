@@ -9,12 +9,13 @@ from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QFont, QPen, QPainter, QDesktopServices, QPixmap
 from PySide6.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QLabel, QPushButton,
     QGraphicsScene, QGraphicsView, QGraphicsEllipseItem, QGraphicsItem, QListWidget,
-    QListWidgetItem, QSplitter, QMessageBox,QDialog,QTextBrowser,QInputDialog)
+    QListWidgetItem, QSplitter, QMessageBox,QDialog,QTextBrowser,QInputDialog,QMenu)
 
 
 class Canvas(QGraphicsView):
     def node_at(self,event):
-        item=self.itemAt(event.position().toPoint())
+        position=event.position().toPoint() if hasattr(event,'position') else event.pos()
+        item=self.itemAt(position)
         while item and item.data(0) is None:item=item.parentItem()
         return tuple(item.data(0)) if item else None
 
@@ -28,6 +29,14 @@ class Canvas(QGraphicsView):
         super().mouseReleaseEvent(event)
         if key and key[0]=='record' and event.button()==Qt.MouseButton.LeftButton:
             self.preview_record(key)
+
+    def contextMenuEvent(self,event):
+        key=self.node_at(event)
+        if key and key[0] in ('space','topic'):
+            self.node_menu(key,event.globalPos())
+            event.accept()
+        else:
+            super().contextMenuEvent(event)
 
     def wheelEvent(self,event):
         factor=1.2 if event.angleDelta().y()>0 else 1/1.2
@@ -68,6 +77,7 @@ class ParaGraph(QWidget):
         self.view.setMouseTracking(True)
         self.view.hover_node=self.reveal
         self.view.preview_record=self.preview_record
+        self.view.node_menu=self.node_menu
         self.view.setRenderHint(QPainter.RenderHint.Antialiasing)
         self.view.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
         self.view.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
@@ -118,8 +128,10 @@ class ParaGraph(QWidget):
             key=('topic',sid,name);node(key,name,'#88b6a6');edge(('space',sid),key,'소주제')
         for rid,title in self.lib.db.execute('SELECT id,title FROM record ORDER BY created_at'):
             node(('record',rid),title,'#b0adb9')
-        for sid,rid,state,reason,topic in self.lib.db.execute("""SELECT l.para_space_id,l.record_id,l.state,l.reason,t.name
-            FROM para_link l LEFT JOIN pc_topic t ON t.record_id=l.record_id WHERE l.state IN ('confirmed','proposed')"""):
+        for sid,rid,state,reason,topic in self.lib.db.execute("""SELECT l.para_space_id,l.record_id,l.state,l.reason,COALESCE(o.name,t.name)
+            FROM para_link l LEFT JOIN pc_topic t ON t.record_id=l.record_id
+            LEFT JOIN pc_project_record_topic o ON o.project_id=l.para_space_id AND o.record_id=l.record_id
+            WHERE l.state IN ('confirmed','proposed')"""):
             parent=('space',sid)
             if topic:
                 key=('topic',sid,topic);node(key,topic,'#88b6a6')
@@ -302,8 +314,19 @@ class ParaGraph(QWidget):
             QMessageBox.information(self,'이름 확인','이미 사용 중인 프로젝트 이름이에요.');return True
         return False
 
+    def node_menu(self,key,position):
+        if key[0]=='space' and ('kind','Project') not in self.neighbors[key]:return
+        if key[0]=='topic' and ('kind','Project') not in self.neighbors[('space',key[1])]:return
+        menu=QMenu(self)
+        rename=menu.addAction('이름 변경')
+        if menu.exec(position)==rename:
+            self.select(key)
+            if key[0]=='space':self.rename_project()
+            else:self.rename_topic()
+
     def rename_project(self):
         key=self.selected_key
+        if not key or key[0]!='space':return
         name,ok=QInputDialog.getText(self,'프로젝트 이름 변경','새 이름',text=self.names[key])
         if not ok or not name.strip() or name.strip()==self.names[key] or self.name_exists(name):return
         folder=self.lib.project_folder(key[1])
@@ -312,6 +335,35 @@ class ParaGraph(QWidget):
                 self.lib.db.execute("INSERT OR IGNORE INTO pc_setting VALUES (?,?)",('folder-name:'+key[1],folder.name))
             self.lib.db.execute('UPDATE para_space SET name=? WHERE id=?',(name.strip(),key[1]))
         self.reload()
+
+    def rename_topic(self):
+        key=self.selected_key
+        if not key or key[0]!='topic':return
+        if ('kind','Project') not in self.neighbors[('space',key[1])]:return
+        project_id,old_name=key[1],key[2]
+        name,ok=QInputDialog.getText(self,'소프로젝트 이름 변경','새 이름',text=old_name)
+        if not ok or not name.strip():return
+        name=name.strip()
+        if name==old_name:return
+        if (self.lib.db.execute('SELECT 1 FROM pc_project_topic WHERE project_id=? AND name=?',(project_id,name)).fetchone()
+                or self.lib.db.execute("""SELECT 1 FROM para_link l
+                    LEFT JOIN pc_topic t ON t.record_id=l.record_id
+                    LEFT JOIN pc_project_record_topic o ON o.project_id=l.para_space_id AND o.record_id=l.record_id
+                    WHERE l.para_space_id=? AND COALESCE(o.name,t.name)=? LIMIT 1""",(project_id,name)).fetchone()):
+            QMessageBox.information(self,'이름 확인','이 프로젝트에 이미 같은 이름의 소프로젝트가 있어요.')
+            return
+        with self.lib.db:
+            self.lib.db.execute('INSERT INTO pc_project_topic(project_id,name) VALUES (?,?)',(project_id,name))
+            self.lib.db.execute('DELETE FROM pc_project_topic WHERE project_id=? AND name=?',(project_id,old_name))
+            self.lib.db.execute("""INSERT INTO pc_project_record_topic(project_id,record_id,name)
+                SELECT l.para_space_id,l.record_id,? FROM para_link l
+                LEFT JOIN pc_topic t ON t.record_id=l.record_id
+                LEFT JOIN pc_project_record_topic o ON o.project_id=l.para_space_id AND o.record_id=l.record_id
+                WHERE l.para_space_id=? AND l.state IN ('confirmed','proposed') AND COALESCE(o.name,t.name)=?
+                ON CONFLICT(project_id,record_id) DO UPDATE SET name=excluded.name""",
+                (name,project_id,old_name))
+        self.reload()
+        self.select(('topic',project_id,name),True)
 
     def add_topic(self):
         pid=self.selected_key[1]

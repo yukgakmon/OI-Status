@@ -35,6 +35,7 @@ class Library:
         self.db.execute('CREATE TABLE IF NOT EXISTS pc_setting (key TEXT PRIMARY KEY, value TEXT)')
         self.db.execute("CREATE TABLE IF NOT EXISTS pc_project_topic(project_id TEXT REFERENCES para_space(id),name TEXT NOT NULL,PRIMARY KEY(project_id,name))")
         self.db.execute('CREATE TABLE IF NOT EXISTS pc_topic(record_id TEXT PRIMARY KEY REFERENCES record(id), name TEXT NOT NULL)')
+        self.db.execute('CREATE TABLE IF NOT EXISTS pc_project_record_topic(project_id TEXT REFERENCES para_space(id), record_id TEXT REFERENCES record(id), name TEXT NOT NULL, PRIMARY KEY(project_id,record_id))')
         self.db.execute('CREATE TABLE IF NOT EXISTS pc_record_note(record_id TEXT NOT NULL REFERENCES record(id), body TEXT NOT NULL)')
         if not self.db.execute('SELECT id FROM vault').fetchone():
             v, d = uid(), uid()
