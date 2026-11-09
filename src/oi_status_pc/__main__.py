@@ -13,7 +13,7 @@ from base64 import b64encode
 from PySide6.QtWidgets import QDialog, QTreeWidget, QTreeWidgetItem, QSplitter
 from .project_suggestions import suggest, candidates, accept, suggest_links, accept_links
 from pathlib import Path
-from PySide6.QtCore import QThread, Signal, QUrl, QTimer, Qt
+from PySide6.QtCore import QThread, Signal, QUrl, QTimer, Qt, QStandardPaths
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QPushButton,QLineEdit,QListWidget,QListWidgetItem,QTextEdit,QFileDialog,QMessageBox,QInputDialog,QComboBox,QAbstractItemView)
 from .codex_drafts import process_pending
@@ -70,6 +70,9 @@ class Window(QMainWindow):
             settings.addAction(control.text(),control.click)
             control.hide()
         settings.addAction('활동 폴더 추천', self.recommend_source)
+        settings.addAction('PARA 작업 공간에 자료 배치', self.review_managed_workspace)
+        settings.addAction('미완료 자료 배치 다시 시도', self.retry_managed_files)
+        settings.addAction('배치한 파일 되돌리기', self.revert_managed_file)
         history=QPushButton('파일 변화 이력')
         history.clicked.connect(self.show_history)
         settings.addAction('파일 변화 이력',history.click)
@@ -199,7 +202,7 @@ class Window(QMainWindow):
         tools_row=QHBoxLayout()
         layout.insertLayout(1,tools_row)
         tools_row.addStretch()
-        for title,action in [('작업 이력',self.show_history),('일지',self.show_journal)]:
+        for title,action in [('자료 배치 검토',self.review_managed_workspace),('작업 이력',self.show_history),('일지',self.show_journal)]:
             button=QPushButton(title)
             button.clicked.connect(action)
             tools_row.addWidget(button)
@@ -905,7 +908,8 @@ class Window(QMainWindow):
         version_label+=' · '+('사용자 확정' if r['state']=='confirmed' else '초안')
         self.preview.setHtml('<small>선택한 기록 · '+version_label+'</small><h3>'+escape(r['title'])+'</h3><p>'+
             escape(r['body']).replace('\n','<br>')+'</p><p>'+spaces+'</p><hr><small>원래 위치<br>'+
-            escape(s['path'])+'<br>근거 커밋<br>'+escape(s.get('commit','대기'))+'</small>'+
+            escape(s['path'])+'<br>현재 파일<br>'+escape(s['current_path'])+
+            '<br>근거 커밋<br>'+escape(s.get('commit','대기'))+'</small>'+
             ('<p>'+escape(error['error'])+'</p>' if error and error['error'] else ''))
     def save_version_note(self):
         rid=self.versions.currentData()
@@ -1090,9 +1094,156 @@ class Window(QMainWindow):
         self.draft()
     def open_source(self):
         if self.selected():
-            path=Path(self.lib.source(self.selected()[0])['path'])
+            path=Path(self.lib.source(self.selected()[0])['current_path'])
             if path.exists():QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
             else:QMessageBox.information(self,'원본 위치 변경','원래 위치에 파일이 없습니다. 저장된 커밋의 파일은 보관되어 있습니다.')
+
+    def review_managed_workspace(self):
+        from .managed_workspace import ManagedWorkspace
+
+        manager=ManagedWorkspace(self.lib)
+        candidates=manager.candidates()
+        if not candidates:
+            QMessageBox.information(self,'PARA 자료 배치','검토할 새 수집 파일이 없습니다.')
+            return
+        spaces=list(self.lib.db.execute("SELECT id,kind,name FROM para_space WHERE state<>'closed' ORDER BY kind,name"))
+        dialog=QDialog(self)
+        dialog.setWindowTitle('자료의 실제 위치 검토')
+        dialog.resize(1080,700)
+        layout=QVBoxLayout(dialog)
+        layout.addWidget(QLabel('제안된 위치와 원본 처리 방식을 확인하세요. 보류한 파일은 다음에도 검토할 수 있습니다.'))
+        saved=self.lib.db.execute("SELECT value FROM pc_setting WHERE key='managed_workspace_root'").fetchone()
+        default=Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation))/'workspace'
+        destination=QPushButton(saved[0] if saved else str(default))
+        def choose_workspace():
+            chosen=QFileDialog.getExistingDirectory(dialog,'PARA 작업 공간 선택',str(destination.text()))
+            if chosen:destination.setText(chosen)
+        destination.clicked.connect(choose_workspace)
+        layout.addWidget(QLabel('작업 공간 위치'))
+        layout.addWidget(destination)
+        tree=QTreeWidget()
+        tree.setHeaderLabels(['기존 파일','PARA 제안','원본 처리','검토'])
+        tree.setRootIsDecorated(False)
+        tree.setAlternatingRowColors(True)
+        layout.addWidget(tree,1)
+        decisions={}
+        for candidate in candidates:
+            path=candidate['path']
+            proposed=candidate['para_id']
+            mode=candidate['suggested_mode']
+            decisions[path]=[proposed,mode]
+            item=QTreeWidgetItem(tree)
+            item.setText(0,Path(path).name)
+            item.setToolTip(0,path)
+            item.setText(1,(candidate['para_kind']+' · '+candidate['para_name']) if proposed else '분류 보류')
+            item.setText(2,'원본 이동' if mode=='move' else '원본 유지 · 복사')
+            item.setText(3,'연결 확인 필요' if candidate['link_state']=='proposed' else
+                         '위치 선택 필요' if not proposed else '검토 가능')
+            item.setData(0,Qt.ItemDataRole.UserRole,path)
+        tree.resizeColumnToContents(0)
+        choice=QComboBox()
+        choice.addItem('보류',None)
+        for space in spaces:
+            choice.addItem(space['kind']+' · '+space['name'],space['id'])
+        mode_choice=QComboBox()
+        mode_choice.addItem('원본 이동','move')
+        mode_choice.addItem('원본 유지 · 복사','copy')
+        controls=QHBoxLayout()
+        controls.addWidget(QLabel('선택 파일의 PARA 위치'))
+        controls.addWidget(choice,2)
+        controls.addWidget(QLabel('처리'))
+        controls.addWidget(mode_choice)
+        layout.addLayout(controls)
+        def selected_changed():
+            item=tree.currentItem()
+            if not item:return
+            para_id,mode=decisions[item.data(0,Qt.ItemDataRole.UserRole)]
+            choice.blockSignals(True)
+            mode_choice.blockSignals(True)
+            choice.setCurrentIndex(max(0,choice.findData(para_id)))
+            mode_choice.setCurrentIndex(max(0,mode_choice.findData(mode)))
+            choice.blockSignals(False)
+            mode_choice.blockSignals(False)
+        def decision_changed():
+            item=tree.currentItem()
+            if not item:return
+            path=item.data(0,Qt.ItemDataRole.UserRole)
+            decisions[path]=[choice.currentData(),mode_choice.currentData()]
+            item.setText(1,choice.currentText() if choice.currentData() else '분류 보류')
+            item.setText(2,mode_choice.currentText())
+            item.setText(3,'검토 가능' if choice.currentData() else '보류')
+        tree.currentItemChanged.connect(selected_changed)
+        choice.currentIndexChanged.connect(decision_changed)
+        mode_choice.currentIndexChanged.connect(decision_changed)
+        if tree.topLevelItemCount():tree.setCurrentItem(tree.topLevelItem(0))
+        buttons=QHBoxLayout()
+        graph=QPushButton('PARA 그래프 확인')
+        graph.clicked.connect(lambda:(dialog.reject(),self.navigation.setCurrentIndex(2)))
+        buttons.addWidget(graph)
+        buttons.addStretch()
+        apply_button=QPushButton('검토한 자료 배치')
+        apply_button.clicked.connect(dialog.accept)
+        buttons.addWidget(apply_button)
+        cancel=QPushButton('닫기')
+        cancel.clicked.connect(dialog.reject)
+        buttons.addWidget(cancel)
+        layout.addLayout(buttons)
+        if dialog.exec()!=QDialog.DialogCode.Accepted:return
+        selected=[(path,space_id,mode) for path,(space_id,mode) in decisions.items() if space_id]
+        if not selected:
+            self.statusBar().showMessage('모든 파일이 보류됐습니다. 다음에 다시 검토할 수 있습니다.')
+            return
+        moves=sum(mode=='move' for _,_,mode in selected)
+        copies=len(selected)-moves
+        if QMessageBox.question(self,'실제 파일 배치',
+            f'{len(selected)}개 파일을 {destination.text()} 아래의 PARA 폴더에 배치합니다.\n'
+            f'원본 이동 {moves}개 · 원본 유지 복사 {copies}개\n'
+            '이동하면 이전 경로를 쓰는 다른 프로그램은 파일을 찾지 못할 수 있습니다. 계속할까요?')!=QMessageBox.StandardButton.Yes:
+            return
+        try:
+            planned=manager.plan(destination.text(),selected)
+        except (OSError,ValueError) as exc:
+            QMessageBox.warning(self,'배치안 확인',str(exc))
+            return
+        self.run_task(lambda lib:self.apply_managed_transfers(lib,planned))
+
+    @staticmethod
+    def apply_managed_transfers(lib,ids):
+        from .managed_workspace import ManagedWorkspace
+        completed,errors=ManagedWorkspace(lib).apply(ids)
+        return f'{completed}개 파일 배치 완료'+(f' · 확인 필요 {len(errors)}건: {errors[0]}' if errors else '')
+
+    def revert_managed_file(self):
+        rows=self.lib.db.execute("SELECT id,source_path,target_path,mode FROM pc_managed_transfer "
+                                 "WHERE state='completed' ORDER BY completed_at DESC").fetchall()
+        if not rows:
+            QMessageBox.information(self,'파일 배치 되돌리기','되돌릴 배치가 없습니다.')
+            return
+        labels=[f"{Path(row['target_path']).name} · {row['mode']} · {row['target_path']}" for row in rows]
+        label,ok=QInputDialog.getItem(self,'파일 배치 되돌리기','파일을 선택하세요',labels,0,False)
+        if not ok:return
+        row=rows[labels.index(label)]
+        if QMessageBox.question(self,'파일 배치 되돌리기',
+            f"배치 후 수정되지 않은 파일만 되돌릴 수 있습니다.\n{row['target_path']}\n계속할까요?")!=QMessageBox.StandardButton.Yes:return
+        try:
+            from .managed_workspace import ManagedWorkspace
+            ManagedWorkspace(self.lib).revert(row['id'])
+            self.statusBar().showMessage('파일 배치를 되돌렸습니다.')
+            self.refresh_spaces()
+        except (OSError,ValueError) as exc:
+            QMessageBox.warning(self,'되돌리기 확인',str(exc))
+
+    def retry_managed_files(self):
+        rows=self.lib.db.execute("SELECT state,error FROM pc_managed_transfer "
+                                 "WHERE state IN ('ready','copying','failed')").fetchall()
+        if not rows:
+            QMessageBox.information(self,'자료 배치 다시 시도','이어갈 배치가 없습니다.')
+            return
+        problem=next((row['error'] for row in rows if row['error']),None)
+        message=f'{len(rows)}개 파일의 미완료 배치를 다시 확인합니다.'
+        if problem:message+='\n이전 오류: '+problem
+        if QMessageBox.question(self,'자료 배치 다시 시도',message)!=QMessageBox.StandardButton.Yes:return
+        self.run_task(lambda lib:self.apply_managed_transfers(lib,None))
     def download_record(self):
         ids=self.selected()
         if len(ids)!=1:

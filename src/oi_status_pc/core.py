@@ -150,7 +150,11 @@ class Library:
     def capture(self, trigger='startup', progress=None):
         from .capture_recovery import CaptureRecovery
         from .initial_collection import collect_root
+        from .managed_workspace import ManagedWorkspace
 
+        _, transfer_errors = ManagedWorkspace(self).recover()
+        if transfer_errors:
+            return '0개 파일 반영', transfer_errors
         recovery = CaptureRecovery(self)
         recovered = recovery.recover()
         count, errors, batch_id = 0, [], None
@@ -187,6 +191,18 @@ class Library:
 
     def source(self, rid):
         source = json.loads(self.db.execute('SELECT value FROM pc_setting WHERE key=?',('source:'+rid,)).fetchone()[0])
+        location = self.db.execute('''
+            SELECT fl.location FROM record_evidence re
+            JOIN activity_event e ON e.id=re.activity_event_id
+            JOIN file_location fl ON fl.file_item_id=e.file_item_id AND fl.active=1
+            WHERE re.record_id=? ORDER BY fl.last_seen_at DESC LIMIT 1''', (rid,)).fetchone()
+        managed_copy = self.db.execute('''
+            SELECT fl.location FROM pc_managed_copy_origin co
+            JOIN file_location fl ON fl.file_item_id=co.target_file_item_id AND fl.active=1
+            WHERE co.source_record_id=? ORDER BY co.created_at DESC LIMIT 1''', (rid,)).fetchone()
+        if managed_copy:
+            location = managed_copy
+        source['current_path'] = location[0] if location else source['path']
         event = self.db.execute(
             'SELECT e.kind FROM record_evidence re JOIN activity_event e ON e.id=re.activity_event_id WHERE re.record_id=?',
             (rid,)).fetchone()
