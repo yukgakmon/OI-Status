@@ -1,0 +1,141 @@
+"""First collection checkpoints use synthetic folders only."""
+
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from oi_status_pc.core import Library
+
+
+def exit_after_first_chunk(root):
+    from oi_status_pc import initial_collection
+
+    original = initial_collection._notify
+
+    def interrupted(progress, **state):
+        original(progress, **state)
+        if state['phase'] == 'collecting' and state['completed_chunks'] == 1:
+            os._exit(73)
+
+    initial_collection._notify = interrupted
+    lib = Library(root / 'library')
+    lib.capture('startup')
+
+
+class InitialCollectionTests(unittest.TestCase):
+    def make_library(self, root):
+        source = root / 'source'
+        for folder in (source, source / 'study', source / 'work'):
+            folder.mkdir(parents=True, exist_ok=True)
+        for index, folder in enumerate((source, source / 'study', source / 'work')):
+            for number in range(2):
+                (folder / f'{index}-{number}.md').write_text(f'fake {index} {number}', encoding='utf-8')
+        lib = Library(root / 'library')
+        lib.add_source(source, consent=True)
+        return lib
+
+    def test_plan_progress_and_completed_baseline(self):
+        with tempfile.TemporaryDirectory(prefix='oi_initial_plan_') as tmp:
+            lib = self.make_library(Path(tmp))
+            try:
+                updates = []
+                self.assertEqual(lib.capture('startup', updates.append), ('6개 파일 반영', []))
+                self.assertEqual([row['planned_files'] for row in lib.db.execute(
+                    'SELECT planned_files FROM pc_initial_chunk ORDER BY rowid')], [2, 2, 2])
+                self.assertEqual(lib.db.execute(
+                    "SELECT COUNT(*) FROM pc_initial_chunk WHERE state='completed'").fetchone()[0], 3)
+                self.assertEqual(lib.db.execute('SELECT state FROM pc_initial_collection').fetchone()[0], 'completed')
+                self.assertEqual(lib.capture('startup')[0], '0개 파일 반영')
+                planned = next(update for update in updates if update['phase'] == 'planned')
+                self.assertEqual(planned['total_files'], 6)
+                self.assertGreater(planned['estimated_library_bytes'], planned['planned_bytes'])
+                self.assertEqual(updates[-1]['phase'], 'completed')
+                self.assertFalse(lib.db.execute('PRAGMA foreign_key_check').fetchall())
+            finally:
+                lib.db.close()
+
+    def test_completed_folder_is_skipped_after_process_exit(self):
+        with tempfile.TemporaryDirectory(prefix='oi_initial_restart_') as tmp:
+            root = Path(tmp)
+            lib = self.make_library(root)
+            lib.db.close()
+            process = subprocess.run(
+                [sys.executable, str(Path(__file__).resolve()), '--child', str(root)],
+                capture_output=True, text=True,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            self.assertEqual(process.returncode, 73, process.stderr)
+            lib = Library(root / 'library')
+            try:
+                self.assertEqual(lib.db.execute(
+                    "SELECT COUNT(*) FROM pc_initial_chunk WHERE state='completed'").fetchone()[0], 1)
+                staged = []
+                original = lib._stage_changed_file
+
+                def observe(root_row, path, *args):
+                    staged.append(path)
+                    return original(root_row, path, *args)
+
+                lib._stage_changed_file = observe
+                self.assertEqual(lib.capture('startup'), ('4개 파일 반영', []))
+                self.assertFalse(any(path.parent == root / 'source' for path in staged))
+                self.assertEqual(lib.db.execute('SELECT COUNT(*) FROM record').fetchone()[0], 6)
+                self.assertEqual(lib.capture('startup')[0], '0개 파일 반영')
+            finally:
+                lib.db.close()
+
+    def test_low_disk_space_pauses_and_resumes(self):
+        with tempfile.TemporaryDirectory(prefix='oi_initial_space_') as tmp:
+            lib = self.make_library(Path(tmp))
+            try:
+                from oi_status_pc import initial_collection
+
+                actual = initial_collection._free_bytes
+                calls = 0
+
+                def partial(path):
+                    nonlocal calls
+                    calls += 1
+                    return 0 if calls >= 3 else actual(path)
+
+                with patch.object(initial_collection, '_free_bytes', partial):
+                    result, errors = lib.capture('startup')
+                self.assertEqual(result, '2개 파일 반영')
+                self.assertTrue(any('여유 공간' in error for error in errors))
+                self.assertEqual(lib.db.execute(
+                    "SELECT COUNT(*) FROM pc_initial_chunk WHERE state='completed'").fetchone()[0], 1)
+                self.assertEqual(lib.db.execute('SELECT state FROM pc_initial_collection').fetchone()[0], 'planned')
+                self.assertEqual(lib.capture('startup'), ('4개 파일 반영', []))
+                self.assertEqual(lib.db.execute('SELECT COUNT(*) FROM record').fetchone()[0], 6)
+            finally:
+                lib.db.close()
+
+    def test_large_folder_has_more_than_one_checkpoint(self):
+        with tempfile.TemporaryDirectory(prefix='oi_initial_many_') as tmp:
+            root = Path(tmp)
+            source = root / 'source'
+            source.mkdir()
+            for number in range(101):
+                (source / f'{number:03}.txt').write_text('fake', encoding='utf-8')
+            lib = Library(root / 'library')
+            try:
+                lib.add_source(source, consent=True)
+                from oi_status_pc.initial_collection import ensure_plan
+
+                source_row = lib.db.execute('SELECT * FROM source_root').fetchone()
+                ensure_plan(lib, source_row)
+                self.assertEqual([row[0] for row in lib.db.execute(
+                    'SELECT planned_files FROM pc_initial_chunk ORDER BY rowid')], [100, 1])
+            finally:
+                lib.db.close()
+
+
+if __name__ == '__main__':
+    if len(sys.argv) == 3 and sys.argv[1] == '--child':
+        exit_after_first_chunk(Path(sys.argv[2]))
+    else:
+        unittest.main()

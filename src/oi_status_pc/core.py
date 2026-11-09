@@ -118,12 +118,42 @@ class Library:
                 stage.rename(folder)
         return folder
 
-    def capture(self, trigger='startup'):
+    def _stage_changed_file(self, root, path, baseline, workspace, recovery, batch_id, trigger):
+        before = path.stat()
+        data = path.read_bytes()
+        after = path.stat()
+        if (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size):
+            raise OSError('저장 중인 파일: 다음 캡처에서 재시도')
+        sha = hashlib.sha256(data).hexdigest()
+        old = self.db.execute('SELECT * FROM pc_snapshot WHERE path=?', (str(path),)).fetchone()
+        if old and old['sha'] == sha:
+            return batch_id, 0
+        rel = (Path(root['id']) / path.relative_to(Path(root['location']))).as_posix()
+        prior = self.db.execute('SELECT file_item_id FROM file_location WHERE location=? AND active=1',
+                                (str(path),)).fetchone()
+        origin = self.db.execute('SELECT value FROM pc_setting WHERE key=?',
+                                 ('origin:' + str(path),)).fetchone() if workspace else None
+        if batch_id is None:
+            batch_id = recovery.start(trigger)
+        recovery.stage(batch_id, data, {
+            'root_id': root['id'], 'path': str(path), 'name': path.name,
+            'repo_path': rel, 'baseline': baseline, 'old_exists': bool(old),
+            'record_id': uid(), 'event_id': uid(),
+            'file_id': prior[0] if prior else uid(),
+            'new_file': not bool(prior),
+            'location_id': uid() if not prior else None,
+            'workspace_id': workspace[0] if workspace else None,
+            'origin_id': origin[0] if origin else None,
+        })
+        return batch_id, 1
+
+    def capture(self, trigger='startup', progress=None):
         from .capture_recovery import CaptureRecovery
+        from .initial_collection import collect_root
 
         recovery = CaptureRecovery(self)
         recovered = recovery.recover()
-        count, errors, batch_id, baseline_roots = 0, [], None, []
+        count, errors, batch_id = 0, [], None
         for root in self.db.execute('SELECT * FROM source_root WHERE enabled=1').fetchall():
             base = Path(root['location'])
             if self.home.is_relative_to(base):
@@ -134,7 +164,11 @@ class Library:
                 continue
             baseline = not self.db.execute('SELECT 1 FROM pc_setting WHERE key=?',('baseline:'+root['id'],)).fetchone()
             workspace = self.db.execute('SELECT value FROM pc_setting WHERE key=?',('workspace:'+root['id'],)).fetchone()
-            root_errors = 0
+            if baseline:
+                added, root_errors = collect_root(self, root, workspace, recovery, trigger, progress)
+                count += added
+                errors.extend(root_errors)
+                continue
             for directory, dirs, files in os.walk(base, followlinks=False):
                 dirs[:] = [d for d in dirs if d not in {'.git','node_modules','__pycache__'} and not (Path(directory)/d).is_symlink() and (workspace or not (Path(directory)/d).resolve().is_relative_to(self.home))]
                 for name in files:
@@ -142,45 +176,13 @@ class Library:
                     if path.is_symlink() or path.suffix.lower() in {'.exe','.msi','.tmp','.part','.crdownload'} or name.startswith('~$'):
                         continue
                     try:
-                        before = path.stat()
-                        data = path.read_bytes()
-                        after = path.stat()
-                        if (before.st_mtime_ns,before.st_size)!=(after.st_mtime_ns,after.st_size):
-                            raise OSError('저장 중인 파일: 다음 캡처에서 재시도')
-                        sha = hashlib.sha256(data).hexdigest()
-                        old = self.db.execute('SELECT * FROM pc_snapshot WHERE path=?',(str(path),)).fetchone()
-                        if old and old['sha']==sha:
-                            continue
-                        rel = (Path(root['id'])/path.relative_to(base)).as_posix()
-                        prior = self.db.execute('SELECT file_item_id FROM file_location WHERE location=? AND active=1',(str(path),)).fetchone()
-                        origin = self.db.execute('SELECT value FROM pc_setting WHERE key=?',
-                                                 ('origin:'+str(path),)).fetchone() if workspace else None
-                        if batch_id is None:
-                            batch_id = recovery.start(trigger)
-                        recovery.stage(batch_id, data, {
-                            'root_id': root['id'], 'path': str(path), 'name': name,
-                            'repo_path': rel, 'baseline': baseline, 'old_exists': bool(old),
-                            'record_id': uid(), 'event_id': uid(),
-                            'file_id': prior[0] if prior else uid(),
-                            'new_file': not bool(prior),
-                            'location_id': uid() if not prior else None,
-                            'workspace_id': workspace[0] if workspace else None,
-                            'origin_id': origin[0] if origin else None,
-                        })
-                        count += 1
+                        batch_id, added = self._stage_changed_file(
+                            root, path, False, workspace, recovery, batch_id, trigger)
+                        count += added
                     except OSError as exc:
                         errors.append(f'{name}: {exc}')
-                        root_errors += 1
-            if not root_errors and baseline:
-                baseline_roots.append(root['id'])
         if batch_id:
-            recovery.set_baseline_roots(batch_id, baseline_roots)
             recovery.finish(batch_id)
-        else:
-            with self.db:
-                for root_id in baseline_roots:
-                    self.db.execute('INSERT OR REPLACE INTO pc_setting VALUES (?,?)',
-                                    ('baseline:'+root_id, 'yes'))
         return f'{recovered + count}개 파일 반영', errors
 
     def source(self, rid):

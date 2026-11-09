@@ -7,7 +7,7 @@ import json
 import subprocess
 import ctypes
 from ctypes import wintypes
-from PySide6.QtWidgets import QLabel, QTabWidget, QTextBrowser
+from PySide6.QtWidgets import QLabel, QTabWidget, QTextBrowser, QProgressDialog
 from html import escape
 from base64 import b64encode
 from PySide6.QtWidgets import QDialog, QTreeWidget, QTreeWidgetItem, QSplitter
@@ -22,6 +22,7 @@ from .folder_recommendations import recommend_folders
 
 class Task(QThread):
     result=Signal(str)
+    progress=Signal(object)
     def __init__(self,home,action):
         super().__init__()
         self.home,self.action=home,action
@@ -461,15 +462,20 @@ class Window(QMainWindow):
         else:
             details.setPlainText('아직 캡처한 파일이 없습니다.')
         dialog.exec()
-    def run_task(self,action):
+    def run_task(self,action,on_progress=None):
         if self.worker and self.worker.isRunning():return
         for b in self.buttons:b.setEnabled(False)
         self.answer_row.setEnabled(False)
         self.worker=Task(self.lib.home,action)
         self.worker.result.connect(self.finished)
+        if on_progress:
+            self.worker.progress.connect(on_progress)
         self.worker.start()
         self.statusBar().showMessage('처리 중…')
     def finished(self,message):
+        if getattr(self,'collection_progress',None):
+            self.collection_progress.close()
+            self.collection_progress=None
         for b in self.buttons:b.setEnabled(True)
         self.answer_row.setEnabled(True)
         self.statusBar().showMessage(message)
@@ -497,13 +503,53 @@ class Window(QMainWindow):
     def capture(self,trigger):
         auto=self.auto_consent()
         def task(lib):
-            result,errors=lib.capture(trigger)
+            result,errors=lib.capture(trigger,progress=self.worker.progress.emit)
             if errors:
                 result+=f' · 접근 오류 {len(errors)}개'
-            if auto:
+            unfinished=lib.db.execute("SELECT 1 FROM pc_initial_collection WHERE state='planned' LIMIT 1").fetchone()
+            if unfinished:
+                result+=' · 첫 수집은 다음 실행에서 이어집니다'
+            elif auto:
                 result+=' · '+process_pending(lib)
             return result
-        self.run_task(task)
+        self.run_task(task,self.show_collection_progress)
+
+    def show_collection_progress(self,state):
+        phase=state['phase']
+        if phase=='planning':
+            self.statusBar().showMessage(
+                f"첫 수집 대상 확인 중 · {state.get('scanned_folders',0)}개 폴더 / "
+                f"{state['total_files']}개 파일")
+            return
+        if phase=='planned':
+            if getattr(self,'collection_progress',None):
+                self.collection_progress.close()
+            total=state['total_files']
+            self.collection_progress=QProgressDialog('', '', 0, max(1,total), self)
+            self.collection_progress.setCancelButton(None)
+            self.collection_progress.setWindowTitle('첫 자료 수집')
+            self.collection_progress.setMinimumDuration(0)
+            mib=lambda value: f'{value/(1024*1024):.1f}MB'
+            self.collection_progress.setLabelText(
+                f"{state['root']}\n{total}개 파일 · 원본 {mib(state['planned_bytes'])}\n"
+                f"필요 공간 추정 {mib(state['estimated_library_bytes'])} · 현재 여유 {mib(state['free_bytes'])}")
+            self.collection_progress.setValue(state['done_files'])
+            self.collection_progress.show()
+            return
+        if phase in ('collecting','retry_needed','blocked'):
+            dialog=getattr(self,'collection_progress',None)
+            if dialog:
+                dialog.setValue(state['done_files'])
+                if phase=='collecting':
+                    dialog.setLabelText(
+                        f"{state['root']}\n{state['done_files']}/{state['total_files']}개 파일 · "
+                        f"{state['completed_chunks']}/{state['total_chunks']}개 묶음 완료")
+                else:
+                    dialog.setLabelText(f"{state['root']}\n{state['reason']} · 다음 실행에서 이어집니다")
+            return
+        if phase=='completed' and getattr(self,'collection_progress',None):
+            self.collection_progress.close()
+            self.collection_progress=None
     def draft(self):
         if self.auto_consent() or QMessageBox.question(self,'Codex 기록 처리','모든 대기·실패 기록의 내용과 이미지를 Codex에 전달할까요?')==QMessageBox.StandardButton.Yes:
             self.run_task(lambda lib:process_pending(lib,retry_failed=True))
