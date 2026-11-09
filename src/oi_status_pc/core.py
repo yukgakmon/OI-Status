@@ -47,7 +47,7 @@ class Library:
             self.git('init')
 
     def git(self, *args):
-        result = subprocess.run(['git','-c',f'safe.directory={self.repo.as_posix()}', '-c','user.name=OI Status','-c','user.email=local@oi.invalid',*args], cwd=self.repo, capture_output=True, check=True, creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        result = subprocess.run(['git','-c',f'safe.directory={self.repo.as_posix()}', '-c','core.autocrlf=false', '-c','user.name=OI Status','-c','user.email=local@oi.invalid',*args], cwd=self.repo, capture_output=True, check=True, creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
         return result.stdout.decode('utf-8', errors='replace').strip()
 
     def add_source(self, path, consent=False):
@@ -119,7 +119,11 @@ class Library:
         return folder
 
     def capture(self, trigger='startup'):
-        count, errors, events = 0, [], []
+        from .capture_recovery import CaptureRecovery
+
+        recovery = CaptureRecovery(self)
+        recovered = recovery.recover()
+        count, errors, batch_id, baseline_roots = 0, [], None, []
         for root in self.db.execute('SELECT * FROM source_root WHERE enabled=1').fetchall():
             base = Path(root['location'])
             if self.home.is_relative_to(base):
@@ -130,6 +134,7 @@ class Library:
                 continue
             baseline = not self.db.execute('SELECT 1 FROM pc_setting WHERE key=?',('baseline:'+root['id'],)).fetchone()
             workspace = self.db.execute('SELECT value FROM pc_setting WHERE key=?',('workspace:'+root['id'],)).fetchone()
+            root_errors = 0
             for directory, dirs, files in os.walk(base, followlinks=False):
                 dirs[:] = [d for d in dirs if d not in {'.git','node_modules','__pycache__'} and not (Path(directory)/d).is_symlink() and (workspace or not (Path(directory)/d).resolve().is_relative_to(self.home))]
                 for name in files:
@@ -147,60 +152,36 @@ class Library:
                         if old and old['sha']==sha:
                             continue
                         rel = (Path(root['id'])/path.relative_to(base)).as_posix()
-                        target = self.repo / rel
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        target.write_bytes(data)
-                        rid = uid()
-                        body = f'{"기준 상태 등록" if baseline else "파일 수정" if old else "새 파일 발견"}: {name}'
-                        self.db.execute('INSERT INTO record(id,title,body,state,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?)',(rid,name,body,'draft','ai',now(),now()))
                         prior = self.db.execute('SELECT file_item_id FROM file_location WHERE location=? AND active=1',(str(path),)).fetchone()
-                        fid = prior[0] if prior else uid()
-                        if not prior:
-                            lid=uid()
-                            self.db.execute('INSERT INTO file_item(id,original_name,first_seen_at,last_seen_at) VALUES (?,?,?,?)',(fid,name,now(),now()))
-                            self.db.execute('INSERT INTO file_location(id,file_item_id,device_id,location,first_seen_at,last_seen_at) VALUES (?,?,?,?,?,?)',(lid,fid,self.device,str(path),now(),now()))
-                            self.db.execute('INSERT INTO source_membership VALUES (?,?,?)',(root['id'],lid,now()))
-                        eid=uid()
-                        self.db.execute('INSERT INTO activity_event(id,device_id,file_item_id,kind,occurred_at,detected_at) VALUES (?,?,?,?,?,?)',(eid,self.device,fid,'manual' if baseline else 'changed' if old else 'created',now(),now()))
-                        self.db.execute('INSERT INTO record_evidence(record_id,activity_event_id,added_at) VALUES (?,?,?)',(rid,eid,now()))
-                        if workspace:
-                            self.db.execute("INSERT INTO para_link(id,record_id,para_space_id,reason,state,created_by) VALUES (?,?,?,?,'confirmed','user')",(uid(),rid,workspace[0],'Project 작업 폴더에서 수집'))
-                            origin=self.db.execute('SELECT value FROM pc_setting WHERE key=?',('origin:'+str(path),)).fetchone()
-                            if origin:
-                                self.db.execute("INSERT INTO record_relation(id,from_record_id,to_record_id,relation_type,reason,state) VALUES (?,?,?,?,?,'confirmed')",(uid(),rid,origin[0],'derived_from','이 버전에서 복사해 작업을 시작함'))
-                        events.append((eid,rel))
-                        self.db.execute('INSERT INTO pc_snapshot VALUES (?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET sha=excluded.sha,record_id=excluded.record_id',(str(path),root['id'],sha,rid,rel))
-                        self.db.execute('INSERT INTO pc_pending(record_id,state) VALUES (?,?)',(rid,'baseline' if baseline else 'pending'))
-                        self.db.execute('INSERT INTO pc_setting VALUES (?,?)',('source:'+rid,json.dumps({'path':str(path),'repo_path':rel,'sha':sha},ensure_ascii=False)))
+                        origin = self.db.execute('SELECT value FROM pc_setting WHERE key=?',
+                                                 ('origin:'+str(path),)).fetchone() if workspace else None
+                        if batch_id is None:
+                            batch_id = recovery.start(trigger)
+                        recovery.stage(batch_id, data, {
+                            'root_id': root['id'], 'path': str(path), 'name': name,
+                            'repo_path': rel, 'baseline': baseline, 'old_exists': bool(old),
+                            'record_id': uid(), 'event_id': uid(),
+                            'file_id': prior[0] if prior else uid(),
+                            'new_file': not bool(prior),
+                            'location_id': uid() if not prior else None,
+                            'workspace_id': workspace[0] if workspace else None,
+                            'origin_id': origin[0] if origin else None,
+                        })
                         count += 1
                     except OSError as exc:
                         errors.append(f'{name}: {exc}')
-            if not errors:
-                self.db.execute('INSERT OR REPLACE INTO pc_setting VALUES (?,?)',('baseline:'+root['id'],'yes'))
-        if count:
-            try:
-                self.git('add','--all')
-                if self.git('diff','--cached','--name-only'):
-                    self.git('commit','-m',f'{trigger}: capture {count} changed files')
-                oid = self.git('rev-parse','HEAD')
-                existing=self.db.execute('SELECT id FROM git_capture WHERE commit_oid=?',(oid,)).fetchone()
-                cid=existing[0] if existing else uid()
-                if not existing:
-                    self.db.execute('INSERT INTO git_capture(id,device_id,trigger_kind,commit_oid,state,started_at,finished_at) VALUES (?,?,?,?,?,?,?)',(cid,self.device,trigger,oid,'committed',now(),now()))
-                for eid,rel in events:
-                    self.db.execute('INSERT INTO git_capture_event VALUES (?,?,?)',(cid,eid,rel))
-                for row in self.db.execute("SELECT key,value FROM pc_setting WHERE key LIKE 'source:%'").fetchall():
-                    source = json.loads(row['value'])
-                    if 'commit' not in source:
-                        source['commit']=oid
-                        self.db.execute('UPDATE pc_setting SET value=? WHERE key=?',(json.dumps(source,ensure_ascii=False),row['key']))
-                self.db.commit()
-            except Exception:
-                self.db.rollback()
-                raise
+                        root_errors += 1
+            if not root_errors and baseline:
+                baseline_roots.append(root['id'])
+        if batch_id:
+            recovery.set_baseline_roots(batch_id, baseline_roots)
+            recovery.finish(batch_id)
         else:
-            self.db.commit()
-        return f'{count}개 파일 반영', errors
+            with self.db:
+                for root_id in baseline_roots:
+                    self.db.execute('INSERT OR REPLACE INTO pc_setting VALUES (?,?)',
+                                    ('baseline:'+root_id, 'yes'))
+        return f'{recovered + count}개 파일 반영', errors
 
     def source(self, rid):
         source = json.loads(self.db.execute('SELECT value FROM pc_setting WHERE key=?',('source:'+rid,)).fetchone()[0])
