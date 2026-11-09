@@ -1,4 +1,6 @@
 from pathlib import Path
+import subprocess
+import sys
 from PySide6.QtCore import QSettings, QStandardPaths, Qt
 from PySide6.QtGui import QColor, QPen
 from PySide6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QFileDialog,
@@ -31,6 +33,12 @@ def setup_library():
             check.setChecked(True)
             layout.addWidget(check)
             sources.append(check)
+    ai_auto = QCheckBox('선택한 폴더의 새 기록을 Codex에 보내 자동으로 정리')
+    ai_auto.setChecked(True)
+    layout.addWidget(ai_auto)
+    login_auto = QCheckBox('Windows 로그인 때 앱을 열어 수집·정리')
+    login_auto.setChecked(True)
+    layout.addWidget(login_auto)
     buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
     layout.addWidget(buttons)
     buttons.accepted.connect(dialog.accept)
@@ -56,7 +64,18 @@ def setup_library():
         from contextlib import closing
         with closing(sqlite3.connect(location/'library.sqlite3')) as db:
             db.execute("INSERT OR REPLACE INTO pc_setting VALUES ('first_capture','yes')")
+            db.execute("INSERT OR REPLACE INTO pc_setting VALUES ('codex_auto_consent',?)",('yes' if ai_auto.isChecked() else 'no',))
             db.commit()
+        if sys.platform == 'win32' and login_auto.isChecked():
+            import winreg
+            exe = Path(sys.executable).with_name('pythonw.exe')
+            launcher = Path(__file__).resolve().parents[1] / 'oi_status_login.pyw'
+            command = subprocess.list2cmdline([str(exe),str(launcher),'--home',str(location),'--login-capture'])
+            try:
+                with winreg.CreateKey(winreg.HKEY_CURRENT_USER,r'Software\Microsoft\Windows\CurrentVersion\Run') as key:
+                    winreg.SetValueEx(key,'OI Status',0,winreg.REG_SZ,command)
+            except OSError as exc:
+                QMessageBox.warning(dialog,'자동 시작 설정',f'Library는 준비됐지만 Windows 로그인 자동 시작을 등록하지 못했어요: {exc}')
         settings.setValue('library',str(location))
         return str(location)
 

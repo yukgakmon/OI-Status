@@ -478,16 +478,7 @@ class Window(QMainWindow):
         self.capture('startup')
     def auto_consent(self):
         row=self.lib.db.execute("SELECT value FROM pc_setting WHERE key='codex_auto_consent'").fetchone()
-        if row:
-            return row[0]=='yes'
-        enabled=QMessageBox.question(
-            self,'Codex 자동 초안 처리',
-            '동의한 폴더에서 캡처한 기록의 파일 내용과 이미지를 Codex로 전달하여 자동으로 초안과 PARA 연결을 제안합니다.\n'
-            '불확실한 맥락은 질문으로 남깁니다. 자동 처리를 켤까요?'
-        )==QMessageBox.StandardButton.Yes
-        self.lib.db.execute("INSERT INTO pc_setting(key,value) VALUES ('codex_auto_consent',?)",('yes' if enabled else 'no',))
-        self.lib.db.commit()
-        return enabled
+        return bool(row and row[0]=='yes')
     def toggle_auto(self):
         row=self.lib.db.execute("SELECT value FROM pc_setting WHERE key='codex_auto_consent'").fetchone()
         if row and row[0]=='yes':
