@@ -1,4 +1,5 @@
 from pathlib import Path
+from datetime import datetime
 import subprocess
 import sys
 from PySide6.QtCore import QSettings, QStandardPaths, Qt
@@ -9,15 +10,20 @@ from .core import Library
 from .folder_recommendations import recommend_folders
 
 
-def setup_library():
+def setup_library(fresh_test=False):
     settings = QSettings('OI', 'OI Status')
-    saved = settings.value('library')
+    saved = None if fresh_test else settings.value('library')
     if saved and (Path(saved) / 'library.sqlite3').is_file():
         return saved
+    test_root = Path.home() / 'OI Status Test' / datetime.now().strftime('%Y%m%d_%H%M%S_%f') if fresh_test else None
     dialog = QDialog()
-    dialog.setWindowTitle('내 Library 시작하기')
+    dialog.setWindowTitle('빈 시험용 Library 시작하기' if fresh_test else '내 Library 시작하기')
     layout = QVBoxLayout(dialog)
-    folder = QPushButton(str(Path.home() / 'OI Library'))
+    if fresh_test:
+        info = QLabel('기존 Library는 그대로 둡니다. 이번 시험만 사용할 빈 Library와 작업 공간을 만듭니다.\n자료 폴더는 직접 선택해 주세요.')
+        info.setWordWrap(True)
+        layout.addWidget(info)
+    folder = QPushButton(str(test_root / 'library' if fresh_test else Path.home() / 'OI Library'))
     def choose():
         value = QFileDialog.getExistingDirectory(dialog, '보관함 선택')
         if value:
@@ -26,7 +32,7 @@ def setup_library():
     layout.addWidget(QLabel('자료를 보관할 위치'))
     layout.addWidget(folder)
     documents = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
-    workspace = QPushButton(str(Path(documents) / 'workspace'))
+    workspace = QPushButton(str(test_root / 'workspace' if fresh_test else Path(documents) / 'workspace'))
     def choose_workspace():
         value = QFileDialog.getExistingDirectory(dialog, '작업 공간 선택', str(Path(documents)))
         if value:
@@ -42,7 +48,7 @@ def setup_library():
         if path and Path(path).is_dir() and str(Path(path).resolve()).casefold() not in seen:
             seen.add(str(Path(path).resolve()).casefold())
             check = QCheckBox(path)
-            check.setChecked(True)
+            check.setChecked(not fresh_test)
             layout.addWidget(check)
             sources.append(check)
     extra = QPushButton('다른 폴더 추가')
@@ -84,10 +90,10 @@ def setup_library():
     explanation.setWordWrap(True)
     layout.addWidget(explanation)
     ai_auto = QCheckBox('선택한 폴더의 새 기록을 Codex에 보내 자동으로 정리')
-    ai_auto.setChecked(True)
+    ai_auto.setChecked(not fresh_test)
     layout.addWidget(ai_auto)
     login_auto = QCheckBox('Windows 로그인 때 앱을 열어 수집·정리')
-    login_auto.setChecked(True)
+    login_auto.setChecked(not fresh_test)
     layout.addWidget(login_auto)
     buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
     layout.addWidget(buttons)
@@ -104,6 +110,9 @@ def setup_library():
                 paths.append(path)
         if managed == location or managed.is_relative_to(location) or location.is_relative_to(managed):
             QMessageBox.warning(dialog,'위치 확인','작업 공간과 Library 저장소를 서로 다른 위치로 선택하세요.')
+            continue
+        if fresh_test and any(path.exists() and (not path.is_dir() or any(path.iterdir())) for path in (location, managed)):
+            QMessageBox.warning(dialog,'시험 공간 확인','빈 시험용 Library와 작업 공간 폴더를 선택하세요. 기존 데이터가 있는 폴더는 사용하지 않습니다.')
             continue
         if any(location.is_relative_to(p) or p.is_relative_to(location) for p in paths):
             QMessageBox.warning(dialog,'위치 확인','보관함과 수집 폴더가 겹칩니다. 위치를 변경하세요.')
@@ -129,7 +138,7 @@ def setup_library():
             db.execute("INSERT OR REPLACE INTO pc_setting VALUES ('codex_auto_consent',?)",('yes' if ai_auto.isChecked() else 'no',))
             db.execute("INSERT OR REPLACE INTO pc_setting VALUES ('managed_workspace_root',?)",(str(managed),))
             db.commit()
-        if sys.platform == 'win32' and login_auto.isChecked():
+        if not fresh_test and sys.platform == 'win32' and login_auto.isChecked():
             import winreg
             exe = Path(sys.executable).with_name('pythonw.exe')
             launcher = Path(__file__).resolve().parents[1] / 'oi_status_login.pyw'
@@ -139,7 +148,8 @@ def setup_library():
                     winreg.SetValueEx(key,'OI Status',0,winreg.REG_SZ,command)
             except OSError as exc:
                 QMessageBox.warning(dialog,'자동 시작 설정',f'Library는 준비됐지만 Windows 로그인 자동 시작을 등록하지 못했어요: {exc}')
-        settings.setValue('library',str(location))
+        if not fresh_test:
+            settings.setValue('library',str(location))
         return str(location)
 
 

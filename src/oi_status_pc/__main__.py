@@ -1513,7 +1513,7 @@ class Window(QMainWindow):
 def main():
     app=QApplication(sys.argv)
     home=(sys.argv[sys.argv.index('--home')+1] if '--home' in sys.argv and
-          sys.argv.index('--home')+1 < len(sys.argv) else setup_library())
+          sys.argv.index('--home')+1 < len(sys.argv) else setup_library(fresh_test='--fresh-test' in sys.argv))
     if not home:return
     window=Window(home,login_capture='--login-capture' in sys.argv);window.show();sys.exit(app.exec())
 
