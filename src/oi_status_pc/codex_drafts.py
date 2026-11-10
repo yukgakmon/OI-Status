@@ -143,7 +143,7 @@ def generate(lib, ids):
     return f'{len(targets)}개 기록 처리 완료'
 
 
-def process_pending(lib, batch_size=3, generate_fn=None, retry_failed=False):
+def process_pending(lib, batch_size=3, generate_fn=None, retry_failed=False, progress=None):
     """Process every waiting record in bounded Codex calls; stop on the first failure."""
     if batch_size < 1:
         raise ValueError('batch_size must be positive')
@@ -154,6 +154,8 @@ def process_pending(lib, batch_size=3, generate_fn=None, retry_failed=False):
         f'SELECT record_id FROM pc_pending WHERE state IN {states} ORDER BY rowid'
     )]
     completed = 0
+    if progress:
+        progress(completed,len(ids),'records')
     for offset in range(0, len(ids), batch_size):
         batch = ids[offset:offset + batch_size]
         try:
@@ -166,8 +168,12 @@ def process_pending(lib, batch_size=3, generate_fn=None, retry_failed=False):
                 )
             return f'{completed}개 초안 완료, {len(batch)}개 처리 실패: {exc}'
         completed += len(batch)
+        if progress:
+            progress(completed,len(ids),'records')
     if generate_fn is generate:
         from .project_suggestions import accept, suggest, suggest_links
+        if progress:
+            progress(completed,len(ids),'links')
         suggest_links(lib)
         created=[]
         while True:

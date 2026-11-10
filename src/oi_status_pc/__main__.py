@@ -51,6 +51,10 @@ class Window(QMainWindow):
             self.navigation.addTab(QWidget(),name)
         self.navigation.setMaximumHeight(self.navigation.tabBar().sizeHint().height()+6)
         layout.addWidget(self.navigation)
+        self.first_use_resume=QPushButton('첫 자료 정리 계속하기')
+        self.first_use_resume.clicked.connect(self.show_first_use)
+        self.first_use_resume.hide()
+        layout.addWidget(self.first_use_resume)
         self.buttons=[]
         row=QHBoxLayout(); layout.addLayout(row)
         for title,action in [('수집 폴더 동의',self.add_source),('지금 기록',lambda:self.capture('manual')),('시작 시 정리',self.startup),('대기 기록 재처리',self.draft),('자동 처리 설정',self.toggle_auto),('PARA 공간 만들기',self.project)]:
@@ -70,6 +74,7 @@ class Window(QMainWindow):
             settings.addAction(control.text(),control.click)
             control.hide()
         settings.addAction('활동 폴더 추천', self.recommend_source)
+        settings.addAction('첫 자료 정리 다시 보기', self.show_first_use)
         settings.addAction('PARA 작업 공간에 자료 배치', self.review_managed_workspace)
         settings.addAction('미완료 자료 배치 다시 시도', self.retry_managed_files)
         settings.addAction('배치한 파일 되돌리기', self.revert_managed_file)
@@ -252,9 +257,169 @@ class Window(QMainWindow):
         if sys.platform=='win32':
             self.hotkey=bool(ctypes.windll.user32.RegisterHotKey(wintypes.HWND(int(self.winId())), 1734, 0x4000|2|4, ord('R')))
             self.statusBar().showMessage('지금 기록 단축키: Ctrl+Shift+R' if self.hotkey else '단축키 사용 중 · 지금 기록 버튼을 이용하세요')
-        first=self.lib.db.execute("DELETE FROM pc_setting WHERE key='first_capture'").rowcount
-        self.lib.db.commit()
+        first=bool(self.lib.db.execute("SELECT 1 FROM pc_setting WHERE key='first_capture'").fetchone())
+        review=self.lib.db.execute("SELECT value FROM pc_setting WHERE key='first_use_stage'").fetchone()
+        self.first_use_resume.setVisible(bool(review and review[0]=='review'))
         QTimer.singleShot(0,self.startup if login_capture or first else self.resume_pending)
+        if review and review[0]=='review' and not (login_capture or first):
+            QTimer.singleShot(100,self.show_first_use)
+
+    def show_first_use(self):
+        """Keep the first collection's review and next action in one place."""
+        existing=getattr(self,'first_use_dialog',None)
+        if existing and existing.isVisible():
+            existing.raise_()
+            return
+        dialog=QDialog(self)
+        self.first_use_dialog=dialog
+        dialog.setWindowTitle('내 자료로 시작하기')
+        dialog.resize(780,560)
+        layout=QVBoxLayout(dialog)
+        heading=QLabel('모아온 자료가 어떻게 연결됐는지 살펴보세요')
+        heading.setStyleSheet('font-size:19px;font-weight:600;')
+        layout.addWidget(heading)
+        total=self.lib.db.execute('SELECT count(*) FROM record').fetchone()[0]
+        processable=self.lib.db.execute(
+            "SELECT count(*) FROM pc_pending WHERE state IN ('pending','baseline','failed')"
+        ).fetchone()[0]
+        question_ids=[row[0] for row in self.lib.db.execute(
+            "SELECT DISTINCT q.record_id FROM context_question q WHERE q.state='open'"
+        )]
+        undecided=self.lib.db.execute(
+            "SELECT count(*) FROM pc_snapshot s WHERE NOT EXISTS (SELECT 1 FROM para_link l "
+            "WHERE l.record_id=s.record_id AND l.state IN ('proposed','confirmed'))"
+        ).fetchone()[0]
+        placed=self.lib.db.execute(
+            "SELECT count(*) FROM pc_managed_transfer WHERE state='completed'"
+        ).fetchone()[0]
+        summary=QLabel(f'가져온 기록 {total}개 · AI 정리 대기 {processable}개 · 연결 확인 {undecided}개 · 질문 {len(question_ids)}개 · 배치 {placed}개')
+        summary.setWordWrap(True)
+        layout.addWidget(summary)
+        projects=QTreeWidget()
+        projects.setHeaderLabels(['Project','연결된 기록','어떤 작업인가'])
+        projects.setRootIsDecorated(False)
+        projects.setAlternatingRowColors(True)
+        rows=self.lib.db.execute('''
+            SELECT p.id,p.name,p.grouping_criterion,count(DISTINCT l.record_id) AS records
+            FROM para_space p LEFT JOIN para_link l ON l.para_space_id=p.id
+                AND l.state IN ('proposed','confirmed')
+            WHERE p.kind='Project' AND p.state<>'closed'
+            GROUP BY p.id ORDER BY records DESC,p.name
+        ''').fetchall()
+        for row in rows:
+            item=QTreeWidgetItem(projects)
+            item.setText(0,row['name'])
+            item.setText(1,str(row['records']))
+            item.setText(2,row['grouping_criterion'] or '묶는 기준 확인 필요')
+            item.setData(0,Qt.ItemDataRole.UserRole,row['id'])
+        projects.resizeColumnToContents(0)
+        projects.resizeColumnToContents(1)
+        layout.addWidget(projects,1)
+        detail=QLabel('Project를 선택하면 연결된 자료를 간단히 볼 수 있습니다.')
+        detail.setWordWrap(True)
+        layout.addWidget(detail)
+        def describe_project(item):
+            if item is None:return
+            project_id=item.data(0,Qt.ItemDataRole.UserRole)
+            records=self.lib.db.execute('''
+                SELECT DISTINCT r.title FROM para_link l JOIN record r ON r.id=l.record_id
+                WHERE l.para_space_id=? AND l.state IN ('proposed','confirmed')
+                ORDER BY r.title LIMIT 4
+            ''',(project_id,)).fetchall()
+            titles=' · '.join(row[0] for row in records)
+            detail.setText(item.text(2)+(('\n관련 기록: '+titles) if titles else '\n연결된 기록은 아직 없습니다.'))
+        projects.currentItemChanged.connect(lambda item,_previous:describe_project(item))
+        if projects.topLevelItemCount():projects.setCurrentItem(projects.topLevelItem(0))
+        if not rows:
+            note=QLabel('아직 Project가 없습니다. 기록을 AI로 정리하거나 그래프에서 직접 연결할 수 있습니다.')
+            note.setWordWrap(True)
+            layout.addWidget(note)
+        actions=QHBoxLayout()
+        ai=QPushButton('기록 정리하기')
+        ai.setEnabled(bool(processable))
+        ai.clicked.connect(lambda:(dialog.close(),self.first_use_ai()))
+        actions.addWidget(ai)
+        questions=QPushButton('부족한 맥락 답하기')
+        questions.setEnabled(bool(question_ids))
+        questions.clicked.connect(lambda:(dialog.close(),self.open_questions(question_ids)))
+        actions.addWidget(questions)
+        graph=QPushButton('그래프에서 연결 확인·수정')
+        def open_review_graph():
+            selected=projects.currentItem()
+            dialog.close()
+            self.navigation.setCurrentIndex(2)
+            if selected:
+                self.graph.select(('space',selected.data(0,Qt.ItemDataRole.UserRole)),True)
+        graph.clicked.connect(open_review_graph)
+        actions.addWidget(graph)
+        layout.addLayout(actions)
+        actions=QHBoxLayout()
+        placement=QPushButton('파일 위치 검토·배치')
+        placement.setEnabled(bool(total))
+        placement.clicked.connect(lambda:(dialog.close(),self.review_managed_workspace()))
+        actions.addWidget(placement)
+        start=QPushButton('Project 이어가기 또는 새로 시작')
+        start.clicked.connect(lambda:(dialog.close(),self.start_managed_project()))
+        actions.addWidget(start)
+        layout.addLayout(actions)
+        later=QPushButton('나중에 계속하기')
+        later.clicked.connect(dialog.close)
+        layout.addWidget(later)
+        dialog.show()
+
+    def first_use_ai(self):
+        if not self.auto_consent() and QMessageBox.question(
+                self,'기록 정리 동의',
+                '캡처한 파일 내용과 이미지를 Codex에 전달해 기록과 PARA 연결을 제안할까요?'
+        )!=QMessageBox.StandardButton.Yes:
+            return
+        self.run_task(lambda lib:process_pending(
+            lib,retry_failed=True,progress=lambda done,total,stage:
+                self.worker.progress.emit({'phase':'analyzing','done':done,'total':total,'stage':stage})
+        ),self.show_collection_progress,task_tag='first_use_ai')
+
+    def start_managed_project(self):
+        """Open the actual PARA working folder, including for a new Project."""
+        from .managed_workspace import ManagedWorkspace
+        projects=self.lib.db.execute(
+            "SELECT id,name FROM para_space WHERE kind='Project' AND state<>'closed' ORDER BY name"
+        ).fetchall()
+        labels=[row['name'] for row in projects]+['새 Project 시작']
+        choice,ok=QInputDialog.getItem(self,'다음 작업','이어갈 Project를 선택하거나 새로 시작하세요.',labels,0,False)
+        if not ok:return
+        if choice=='새 Project 시작':
+            name,ok=QInputDialog.getText(self,'새 Project','Project 이름')
+            if not ok or not name.strip():return
+            criterion,ok=QInputDialog.getText(self,'새 Project','이 작업에서 남기려는 결과물은 무엇인가요?')
+            if not ok or not criterion.strip():return
+            if any(row['name']==name.strip() for row in projects):
+                QMessageBox.information(self,'Project 이름','같은 이름의 Project가 있습니다. 기존 Project를 이어서 열어 주세요.')
+                return
+        else:
+            project_id=projects[labels.index(choice)]['id']
+        saved=self.lib.db.execute("SELECT value FROM pc_setting WHERE key='managed_workspace_root'").fetchone()
+        default=Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation))/'workspace'
+        manager=ManagedWorkspace(self.lib)
+        try:
+            root=manager._workspace_root(saved[0] if saved else default)
+            manager._target_root(root)
+            if choice=='새 Project 시작':
+                from .managed_workspace import safe_part
+                import re
+                for part in re.split(r'[/\\]+',name.strip()):safe_part(part)
+                project_id=self.lib.project(name.strip(),criterion.strip())
+            folder=root/manager._space_path(project_id)
+            folder.mkdir(parents=True,exist_ok=True)
+        except (OSError,ValueError) as exc:
+            QMessageBox.warning(self,'작업 폴더 준비',str(exc))
+            return
+        self.refresh_spaces()
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))):
+            QMessageBox.warning(self,'작업 폴더 열기',str(folder)+'\n폴더는 준비됐지만 기본 파일 앱에서 열지 못했습니다.')
+            return
+        with self.lib.db:
+            self.lib.db.execute("INSERT OR REPLACE INTO pc_setting VALUES ('first_use_stage','complete')")
+        self.first_use_resume.hide()
 
     def show_journal(self):
         self.note_date.show()
@@ -465,8 +630,9 @@ class Window(QMainWindow):
         else:
             details.setPlainText('아직 캡처한 파일이 없습니다.')
         dialog.exec()
-    def run_task(self,action,on_progress=None):
+    def run_task(self,action,on_progress=None,task_tag=None):
         if self.worker and self.worker.isRunning():return
+        self.task_tag=task_tag
         for b in self.buttons:b.setEnabled(False)
         self.answer_row.setEnabled(False)
         self.worker=Task(self.lib.home,action)
@@ -476,6 +642,8 @@ class Window(QMainWindow):
         self.worker.start()
         self.statusBar().showMessage('처리 중…')
     def finished(self,message):
+        task_tag=getattr(self,'task_tag',None)
+        self.task_tag=None
         if getattr(self,'collection_progress',None):
             self.collection_progress.close()
             self.collection_progress=None
@@ -483,6 +651,20 @@ class Window(QMainWindow):
         self.answer_row.setEnabled(True)
         self.statusBar().showMessage(message)
         self.refresh_spaces()
+        if task_tag=='capture' and not message.startswith('실패:'):
+            pending=self.lib.db.execute("SELECT 1 FROM pc_initial_collection WHERE state='planned' LIMIT 1").fetchone()
+            first=self.lib.db.execute("SELECT 1 FROM pc_setting WHERE key='first_capture'").fetchone()
+            roots=self.lib.db.execute("SELECT id FROM source_root WHERE enabled=1").fetchall()
+            complete=all(self.lib.db.execute("SELECT 1 FROM pc_setting WHERE key=?",
+                        ('baseline:'+row['id'],)).fetchone() for row in roots)
+            if first and not pending and complete:
+                with self.lib.db:
+                    self.lib.db.execute("DELETE FROM pc_setting WHERE key='first_capture'")
+                    self.lib.db.execute("INSERT OR REPLACE INTO pc_setting VALUES ('first_use_stage','review')")
+                self.first_use_resume.show()
+                QTimer.singleShot(200,self.show_first_use)
+        elif task_tag in ('first_use_ai','first_use_placement'):
+            QTimer.singleShot(200,self.show_first_use)
     def startup(self):
         self.capture('startup')
     def auto_consent(self):
@@ -513,12 +695,38 @@ class Window(QMainWindow):
             if unfinished:
                 result+=' · 첫 수집은 다음 실행에서 이어집니다'
             elif auto:
-                result+=' · '+process_pending(lib)
+                result+=' · '+process_pending(
+                    lib,progress=lambda done,total,stage:self.worker.progress.emit(
+                        {'phase':'analyzing','done':done,'total':total,'stage':stage}))
             return result
-        self.run_task(task,self.show_collection_progress)
+        self.run_task(task,self.show_collection_progress,task_tag='capture')
 
     def show_collection_progress(self,state):
         phase=state['phase']
+        if phase=='analyzing':
+            total=state.get('total',0)
+            done=state.get('done',0)
+            dialog=getattr(self,'collection_progress',None)
+            if dialog and dialog.windowTitle()!='AI 자료 정리':
+                dialog.close()
+                dialog=None
+            if not dialog:
+                dialog=QProgressDialog('', '', 0, max(1,total), self)
+                dialog.setCancelButton(None)
+                dialog.setAutoClose(False)
+                dialog.setAutoReset(False)
+                dialog.setWindowTitle('AI 자료 정리')
+                dialog.setMinimumDuration(0)
+                self.collection_progress=dialog
+            if state.get('stage')=='links':
+                dialog.setRange(0,0)
+                dialog.setLabelText('기록 사이의 관계와 Project 연결을 정리하고 있습니다…')
+            else:
+                dialog.setRange(0,max(1,total))
+                dialog.setLabelText(f'자료의 맥락을 읽고 있습니다 · {done}/{total}개')
+                dialog.setValue(done)
+            self.collection_progress.show()
+            return
         if phase=='planning':
             self.statusBar().showMessage(
                 f"첫 수집 대상 확인 중 · {state.get('scanned_folders',0)}개 폴더 / "
@@ -1205,7 +1413,9 @@ class Window(QMainWindow):
         except (OSError,ValueError) as exc:
             QMessageBox.warning(self,'배치안 확인',str(exc))
             return
-        self.run_task(lambda lib:self.apply_managed_transfers(lib,planned))
+        stage=self.lib.db.execute("SELECT value FROM pc_setting WHERE key='first_use_stage'").fetchone()
+        tag='first_use_placement' if stage and stage[0]=='review' else None
+        self.run_task(lambda lib:self.apply_managed_transfers(lib,planned),task_tag=tag)
 
     @staticmethod
     def apply_managed_transfers(lib,ids):

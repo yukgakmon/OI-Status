@@ -32,7 +32,7 @@ class Canvas(QGraphicsView):
 
     def contextMenuEvent(self,event):
         key=self.node_at(event)
-        if key and key[0] in ('space','topic'):
+        if key and key[0] in ('space','topic','record'):
             self.node_menu(key,event.globalPos())
             event.accept()
         else:
@@ -315,6 +315,9 @@ class ParaGraph(QWidget):
         return False
 
     def node_menu(self,key,position):
+        if key[0]=='record':
+            self.record_menu(key[1],position)
+            return
         if key[0]=='space' and ('kind','Project') not in self.neighbors[key]:return
         if key[0]=='topic' and ('kind','Project') not in self.neighbors[('space',key[1])]:return
         menu=QMenu(self)
@@ -323,6 +326,66 @@ class ParaGraph(QWidget):
             self.select(key)
             if key[0]=='space':self.rename_project()
             else:self.rename_topic()
+
+    def record_menu(self,record_id,position):
+        links=self.lib.db.execute('''
+            SELECT l.id,p.kind,p.name FROM para_link l JOIN para_space p ON p.id=l.para_space_id
+            WHERE l.record_id=? AND l.state IN ('proposed','confirmed') ORDER BY p.kind,p.name
+        ''',(record_id,)).fetchall()
+        menu=QMenu(self)
+        change=menu.addAction('이 기록의 PARA 연결 바꾸기')
+        hold=menu.addAction('현재 연결을 보류')
+        hold.setEnabled(bool(links))
+        action=menu.exec(position)
+        if action not in (change,hold):return
+        if self.lib.db.execute("SELECT 1 FROM pc_managed_transfer WHERE record_id=? AND state='completed'",
+                               (record_id,)).fetchone():
+            QMessageBox.information(self,'이미 배치한 파일',
+                '이 기록의 파일은 작업 공간에 배치됐습니다. 현재 위치와 그래프 연결을 함께 바꾸는 기능은 아직 준비 중입니다.')
+            return
+        old_id=None
+        if len(links)==1:
+            old_id=links[0]['id']
+        elif len(links)>1:
+            names=[row['kind']+' · '+row['name'] for row in links]
+            old,ok=QInputDialog.getItem(self,'변경할 연결','어느 연결을 바꾸거나 보류할까요?',names,0,False)
+            if not ok:return
+            old_id=links[names.index(old)]['id']
+        if action==hold:
+            if old_id is None:return
+            self.hold_record_link(record_id,old_id)
+            return
+        spaces=self.lib.db.execute("SELECT id,kind,name FROM para_space WHERE state<>'closed' ORDER BY kind,name").fetchall()
+        names=[row['kind']+' · '+row['name'] for row in spaces]
+        if not names:
+            QMessageBox.information(self,'PARA 연결','먼저 Project 또는 다른 PARA 공간을 만들어 주세요.')
+            return
+        target,ok=QInputDialog.getItem(self,'연결할 공간','이 기록을 어디에 연결할까요?',names,0,False)
+        if not ok:return
+        self.change_record_link(record_id,old_id,spaces[names.index(target)]['id'])
+
+    def hold_record_link(self,record_id,link_id):
+        """Keep a questionable link in history while removing it from the graph."""
+        with self.lib.db:
+            self.lib.db.execute("UPDATE para_link SET state='rejected' WHERE id=? AND record_id=?",
+                                (link_id,record_id))
+        self.reload()
+
+    def change_record_link(self,record_id,old_link_id,target_space_id):
+        """Replace one active relation without disturbing other uses of this record."""
+        from .core import uid
+        with self.lib.db:
+            if old_link_id:
+                self.lib.db.execute("UPDATE para_link SET state='rejected' WHERE id=? AND record_id=?",
+                                    (old_link_id,record_id))
+            self.lib.db.execute('''
+                INSERT INTO para_link(id,record_id,para_space_id,reason,state,created_by)
+                VALUES (?,?,?,'사용자가 그래프에서 선택','confirmed','user')
+                ON CONFLICT(record_id,para_space_id) DO UPDATE SET
+                    reason=excluded.reason,state='confirmed',created_by='user'
+            ''',(uid(),record_id,target_space_id))
+        self.reload()
+        self.select(('record',record_id),True)
 
     def rename_project(self):
         key=self.selected_key

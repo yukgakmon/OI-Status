@@ -13,6 +13,39 @@ from oi_status_pc.para_graph import ParaGraph
 
 
 class ParaGraphRenameTest(unittest.TestCase):
+    def test_record_review_changes_only_selected_link_and_can_hold_it(self):
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            lib = Library(Path(tmp) / 'vault')
+            try:
+                first = lib.project('OI Status', '앱 개발')
+                shared = lib.project('OI 글쓰기', '글 작성')
+                target = lib.project('OI 발표', '발표 준비')
+                lib.db.execute("INSERT INTO record(id,title,body,created_by,created_at,updated_at) "
+                               "VALUES ('r','기록','', 'user','2026-11-10','2026-11-10')")
+                lib.db.execute("INSERT INTO para_link(id,record_id,para_space_id,state,created_by) "
+                               "VALUES ('old','r',?,'proposed','ai')", (first,))
+                lib.db.execute("INSERT INTO para_link(id,record_id,para_space_id,state,created_by) "
+                               "VALUES ('shared','r',?,'confirmed','user')", (shared,))
+                lib.db.commit()
+                graph = ParaGraph(lib, None)
+                graph.reload()
+                graph.change_record_link('r', 'old', target)
+                active = lib.db.execute("SELECT para_space_id,state FROM para_link WHERE record_id='r' "
+                                        "AND state IN ('proposed','confirmed')").fetchall()
+                self.assertEqual({row['para_space_id'] for row in active}, {shared, target})
+                self.assertEqual(lib.db.execute("SELECT state FROM para_link WHERE id='old'").fetchone()[0],
+                                 'rejected')
+                target_link = lib.db.execute("SELECT id FROM para_link WHERE record_id='r' "
+                                             "AND para_space_id=?", (target,)).fetchone()[0]
+                graph.hold_record_link('r', target_link)
+                self.assertEqual([row[0] for row in lib.db.execute(
+                    "SELECT para_space_id FROM para_link WHERE record_id='r' AND state='confirmed'")],
+                    [shared])
+                graph.close()
+            finally:
+                lib.db.close()
+
     def test_rename_keeps_project_links_and_scopes_shared_record_topic(self):
         app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory() as tmp:

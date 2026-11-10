@@ -24,14 +24,18 @@ class AutoDraftTest(unittest.TestCase):
 
     def test_processes_all_waiting_records_once_in_batches(self):
         batches = []
+        progress = []
 
         def fake_generate(lib, ids):
             batches.append(ids)
             lib.db.executemany("UPDATE pc_pending SET state='ready' WHERE record_id=?", [(rid,) for rid in ids])
             lib.db.commit()
 
-        self.assertEqual(process_pending(self.lib, 3, fake_generate), '4개 초안 처리 완료')
+        self.assertEqual(process_pending(self.lib, 3, fake_generate,
+                                         progress=lambda done,total,stage:progress.append((done,total,stage))),
+                         '4개 초안 처리 완료')
         self.assertEqual([len(batch) for batch in batches], [3, 1])
+        self.assertEqual(progress,[(0,4,'records'),(3,4,'records'),(4,4,'records')])
         self.assertEqual(process_pending(self.lib, 3, fake_generate), '새로 처리할 기록이 없습니다.')
         self.assertEqual(len(batches), 2)
 
