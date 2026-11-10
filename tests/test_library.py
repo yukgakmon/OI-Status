@@ -11,7 +11,7 @@ class LibraryTests(unittest.TestCase):
             try:
                 with self.assertRaises(PermissionError):lib.add_source(source)
                 with self.assertRaisesRegex(ValueError, 'Library'):
-                    lib.add_source(base, True)
+                    lib.add_source(lib.home, True)
                 lib.add_source(source,True)
                 with self.assertRaises(ValueError):lib.add_source(source,True)
                 self.assertEqual(lib.capture()[0],'0개 파일 반영')

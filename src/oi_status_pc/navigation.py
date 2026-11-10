@@ -10,6 +10,30 @@ from .core import Library
 from .folder_recommendations import recommend_folders
 
 
+def _new_child(parent, name, other=None):
+    """Choose a new child without reusing an unrelated existing folder."""
+    for number in range(1, 1000):
+        candidate = parent / (name if number == 1 else f'{name} {number}')
+        if not candidate.exists() and (other is None or not
+                (candidate == other or candidate.is_relative_to(other) or other.is_relative_to(candidate))):
+            return candidate
+    raise ValueError('새 보관 폴더 이름을 정할 수 없습니다.')
+
+
+def storage_paths(library_choice, workspace_choice):
+    """Split overlapping selections into distinct physical storage folders."""
+    library = Path(library_choice).resolve()
+    workspace = Path(workspace_choice).resolve()
+    if library == workspace:
+        container = _new_child(library, 'OI Status')
+        return container / 'Library', container / 'workspace'
+    if workspace.is_relative_to(library):
+        return _new_child(library, 'OI Status Library', workspace), workspace
+    if library.is_relative_to(workspace):
+        return library, _new_child(workspace, 'OI Status workspace', library)
+    return library, workspace
+
+
 def setup_library(fresh_test=False):
     settings = QSettings('OI', 'OI Status')
     saved = None if fresh_test else settings.value('library')
@@ -40,6 +64,9 @@ def setup_library(fresh_test=False):
     workspace.clicked.connect(choose_workspace)
     layout.addWidget(QLabel('앞으로 작업할 PARA 공간 · 나중에 바꿀 수 있습니다'))
     layout.addWidget(workspace)
+    location_hint = QLabel('같은 폴더를 골라도 Library와 작업 공간은 그 안에 별도 하위 폴더로 만듭니다.')
+    location_hint.setWordWrap(True)
+    layout.addWidget(location_hint)
     layout.addWidget(QLabel('처음 살펴볼 폴더를 고르세요. 선택한 폴더의 하위 파일도 포함됩니다.'))
     sources = []
     seen = set()
@@ -100,26 +127,32 @@ def setup_library(fresh_test=False):
     buttons.accepted.connect(dialog.accept)
     buttons.rejected.connect(dialog.reject)
     while dialog.exec():
-        location = Path(folder.text()).resolve()
-        managed = Path(workspace.text()).resolve()
+        selected_location = Path(folder.text()).resolve()
+        selected_managed = Path(workspace.text()).resolve()
+        try:
+            location, managed = storage_paths(selected_location, selected_managed)
+        except ValueError as exc:
+            QMessageBox.warning(dialog,'위치 확인',str(exc))
+            continue
         chosen = sorted((Path(c.text()).resolve() for c in sources if c.isChecked()),
                         key=lambda path: len(path.parts))
         paths = []
         for path in chosen:
             if not any(path.is_relative_to(parent) for parent in paths):
                 paths.append(path)
-        if managed == location or managed.is_relative_to(location) or location.is_relative_to(managed):
-            QMessageBox.warning(dialog,'위치 확인','작업 공간과 Library 저장소를 서로 다른 위치로 선택하세요.')
-            continue
         if fresh_test and any(path.exists() and (not path.is_dir() or any(path.iterdir())) for path in (location, managed)):
             QMessageBox.warning(dialog,'시험 공간 확인','빈 시험용 Library와 작업 공간 폴더를 선택하세요. 기존 데이터가 있는 폴더는 사용하지 않습니다.')
             continue
-        if any(location.is_relative_to(p) or p.is_relative_to(location) for p in paths):
-            QMessageBox.warning(dialog,'위치 확인','보관함과 수집 폴더가 겹칩니다. 위치를 변경하세요.')
+        if any(p.is_relative_to(location) for p in paths):
+            QMessageBox.warning(dialog,'위치 확인','Library 저장소 내부는 수집 폴더로 지정할 수 없습니다.')
             continue
         if any(not path.is_dir() for path in paths):
             QMessageBox.warning(dialog,'폴더 확인','선택한 자료 폴더 중 접근할 수 없는 위치가 있습니다.')
             continue
+        if (location, managed) != (selected_location, selected_managed):
+            QMessageBox.information(dialog,'폴더 자동 분리',
+                f'Library 저장소: {location}\nPARA 작업 공간: {managed}\n'
+                '수집 대상 안의 Library 저장소는 자동으로 제외합니다.')
         lib = Library(location)
         try:
             existing = {Path(r[0]) for r in lib.db.execute('SELECT location FROM source_root WHERE enabled=1')}

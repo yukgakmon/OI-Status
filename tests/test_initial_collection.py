@@ -39,6 +39,68 @@ class InitialCollectionTests(unittest.TestCase):
         lib.add_source(source, consent=True)
         return lib
 
+    def test_documents_source_skips_its_library_but_tracks_workspace(self):
+        with tempfile.TemporaryDirectory(prefix='oi_nested_library_') as tmp:
+            documents = Path(tmp) / 'Documents'
+            workspace = documents / 'workspace' / 'Project' / 'Example'
+            workspace.mkdir(parents=True)
+            (documents / 'note.md').write_text('first', encoding='utf-8')
+            (workspace / 'plan.md').write_text('plan', encoding='utf-8')
+            lib = Library(documents / 'OI Status' / 'Library')
+            try:
+                lib.add_source(documents, consent=True)
+                self.assertEqual(lib.capture('startup'), ('2개 파일 반영', []))
+                self.assertEqual(lib.capture('startup'), ('0개 파일 반영', []))
+                (documents / 'note.md').write_text('second', encoding='utf-8')
+                self.assertEqual(lib.capture('manual'), ('1개 파일 반영', []))
+                self.assertEqual(lib.db.execute('SELECT COUNT(*) FROM record').fetchone()[0], 3)
+                self.assertFalse(any(Path(row[0]).is_relative_to(lib.home) for row in
+                    lib.db.execute('SELECT path FROM pc_snapshot')))
+            finally:
+                lib.db.close()
+
+    def test_parent_and_child_sources_are_collected_once_each(self):
+        with tempfile.TemporaryDirectory(prefix='oi_nested_sources_') as tmp:
+            root = Path(tmp)
+            parent = root / 'Documents'
+            child = parent / 'study'
+            child.mkdir(parents=True)
+            (parent / 'overview.md').write_text('overview', encoding='utf-8')
+            (child / 'notes.md').write_text('notes', encoding='utf-8')
+            lib = Library(root / 'Library')
+            try:
+                lib.add_source(parent, consent=True)
+                lib.add_source(child, consent=True)
+                self.assertEqual(lib.db.execute('SELECT COUNT(*) FROM source_root').fetchone()[0], 1)
+                self.assertEqual(lib.capture('startup'), ('2개 파일 반영', []))
+                self.assertEqual(lib.capture('startup'), ('0개 파일 반영', []))
+                (child / 'notes.md').write_text('more notes', encoding='utf-8')
+                self.assertEqual(lib.capture('manual'), ('1개 파일 반영', []))
+                self.assertEqual(lib.db.execute('SELECT COUNT(*) FROM record').fetchone()[0], 3)
+            finally:
+                lib.db.close()
+
+    def test_adding_parent_after_child_keeps_each_file_once(self):
+        with tempfile.TemporaryDirectory(prefix='oi_parent_after_child_') as tmp:
+            root = Path(tmp)
+            parent = root / 'Documents'
+            child = parent / 'study'
+            child.mkdir(parents=True)
+            (child / 'notes.md').write_text('notes', encoding='utf-8')
+            (parent / 'overview.md').write_text('overview', encoding='utf-8')
+            lib = Library(root / 'Library')
+            try:
+                lib.add_source(child, consent=True)
+                self.assertEqual(lib.capture('startup'), ('1개 파일 반영', []))
+                lib.add_source(parent, consent=True)
+                self.assertEqual(lib.capture('startup'), ('1개 파일 반영', []))
+                self.assertEqual(lib.capture('startup'), ('0개 파일 반영', []))
+                (child / 'notes.md').write_text('more notes', encoding='utf-8')
+                self.assertEqual(lib.capture('manual'), ('1개 파일 반영', []))
+                self.assertEqual(lib.db.execute('SELECT COUNT(*) FROM record').fetchone()[0], 3)
+            finally:
+                lib.db.close()
+
     def test_plan_progress_and_completed_baseline(self):
         with tempfile.TemporaryDirectory(prefix='oi_initial_plan_') as tmp:
             lib = self.make_library(Path(tmp))

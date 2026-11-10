@@ -54,9 +54,12 @@ def ensure_plan(library, root, progress=None):
     chunks = []
     seen_folders = 0
     seen_files = 0
+    excluded = library.excluded_capture_dirs(root)
     for directory, dirs, files in os.walk(base, followlinks=False):
         dirs[:] = sorted(d for d in dirs if d not in SKIPPED_DIRS and
-                         not (Path(directory) / d).is_symlink())
+                         not (Path(directory) / d).is_symlink() and
+                         not any((Path(directory) / d).resolve().is_relative_to(skip)
+                                 for skip in excluded))
         relative = Path(directory).relative_to(base).as_posix()
         for names, byte_count in _chunks_in_folder(directory, files):
             chunks.append((uid(), root['id'], relative, json.dumps(names, ensure_ascii=False),
@@ -79,6 +82,7 @@ def collect_root(library, root, workspace, recovery, trigger, progress=None):
     db = library.db
     base = Path(root['location'])
     plan = ensure_plan(library, root, progress)
+    excluded = library.excluded_capture_dirs(root)
     chunks = db.execute('SELECT * FROM pc_initial_chunk WHERE root_id=? ORDER BY rowid',
                         (root['id'],)).fetchall()
     done = sum(chunk['planned_files'] for chunk in chunks if chunk['state'] == 'completed')
@@ -103,7 +107,7 @@ def collect_root(library, root, workspace, recovery, trigger, progress=None):
         batch_id, chunk_errors = None, []
         for name in json.loads(chunk['file_names_json']):
             path = directory / name
-            if not path.exists():
+            if any(path.resolve().is_relative_to(skip) for skip in excluded) or not path.exists():
                 # A file removed after planning has no bytes to collect.
                 continue
             try:

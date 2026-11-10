@@ -54,14 +54,28 @@ class Library:
         if not consent:
             raise PermissionError('폴더 사용 동의가 필요합니다.')
         path = Path(path).resolve()
-        if not path.is_dir() or path.is_relative_to(self.home) or self.home.is_relative_to(path):
-            raise ValueError('개인 Library 저장소를 포함하지 않는 작업 폴더를 선택하세요.')
+        if not path.is_dir() or path.is_relative_to(self.home):
+            raise ValueError('개인 Library 저장소 내부는 수집 폴더로 선택할 수 없습니다.')
         for row in self.db.execute('SELECT location FROM source_root WHERE enabled=1'):
             other = Path(row[0])
-            if path.is_relative_to(other) or other.is_relative_to(path):
-                raise ValueError('이미 선택된 폴더와 겹칩니다.')
+            if path == other:
+                raise ValueError('이미 선택된 폴더입니다.')
+            if path.is_relative_to(other):
+                return  # The permitted parent already covers this child folder.
         self.db.execute('INSERT INTO source_root(id,device_id,kind,location,consented_at) VALUES (?,?,?,?,?)', (uid(),self.device,'folder',str(path),now()))
         self.db.commit()
+
+    def excluded_capture_dirs(self, root):
+        """Keep the Library and separately registered nested roots out of this scan."""
+        base = Path(root['location']).resolve()
+        excluded = []
+        if self.home.is_relative_to(base) and self.home != base:
+            excluded.append(self.home)
+        for row in self.db.execute('SELECT id,location FROM source_root WHERE enabled=1'):
+            other = Path(row['location']).resolve()
+            if row['id'] != root['id'] and other.is_relative_to(base) and other != base:
+                excluded.append(other)
+        return tuple(excluded)
 
     def project(self, name, criterion, kind='Project'):
         if not name.strip() or not criterion.strip():
@@ -160,8 +174,8 @@ class Library:
         count, errors, batch_id = 0, [], None
         for root in self.db.execute('SELECT * FROM source_root WHERE enabled=1').fetchall():
             base = Path(root['location'])
-            if self.home.is_relative_to(base):
-                errors.append(f'{base}: 개인 Library를 포함하는 폴더는 수집할 수 없음')
+            if base.is_relative_to(self.home):
+                errors.append(f'{base}: 개인 Library 저장소 내부는 수집할 수 없음')
                 continue
             if not base.is_dir():
                 errors.append(f'{base}: 접근할 수 없음')
@@ -173,8 +187,12 @@ class Library:
                 count += added
                 errors.extend(root_errors)
                 continue
+            excluded = self.excluded_capture_dirs(root)
             for directory, dirs, files in os.walk(base, followlinks=False):
-                dirs[:] = [d for d in dirs if d not in {'.git','node_modules','__pycache__'} and not (Path(directory)/d).is_symlink() and (workspace or not (Path(directory)/d).resolve().is_relative_to(self.home))]
+                dirs[:] = [d for d in dirs if d not in {'.git','node_modules','__pycache__'}
+                           and not (Path(directory)/d).is_symlink()
+                           and not any((Path(directory)/d).resolve().is_relative_to(skip)
+                                       for skip in excluded)]
                 for name in files:
                     path = Path(directory)/name
                     if path.is_symlink() or path.suffix.lower() in {'.exe','.msi','.tmp','.part','.crdownload'} or name.startswith('~$'):

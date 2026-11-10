@@ -14,7 +14,7 @@ from unittest.mock import patch
 from PySide6.QtCore import QSettings, QStandardPaths
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 
-from oi_status_pc.navigation import setup_library
+from oi_status_pc.navigation import setup_library, storage_paths
 
 
 class FixedClock:
@@ -26,6 +26,26 @@ class FixedClock:
 class FreshTestProfileTest(unittest.TestCase):
     def setUp(self):
         self.app = QApplication.instance() or QApplication([])
+
+    def test_overlapping_storage_choices_get_separate_children(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            library, workspace = storage_paths(base, base)
+            self.assertEqual(library.parent, workspace.parent)
+            self.assertNotEqual(library, workspace)
+            self.assertTrue(library.is_relative_to(base))
+            self.assertTrue(workspace.is_relative_to(base))
+
+            nested = base / 'workspace'
+            library, workspace = storage_paths(base, nested)
+            self.assertEqual(workspace, nested)
+            self.assertTrue(library.is_relative_to(base))
+            self.assertFalse(library.is_relative_to(workspace))
+
+            library, workspace = storage_paths(base / 'Library', base)
+            self.assertEqual(library, base / 'Library')
+            self.assertTrue(workspace.is_relative_to(base))
+            self.assertFalse(workspace.is_relative_to(library))
 
     def test_new_profile_keeps_saved_library_and_starts_empty(self):
         saved = QSettings('OI', 'OI Status').value('library')
