@@ -1,11 +1,13 @@
 from pathlib import Path
 from datetime import datetime
+import shutil
 import subprocess
 import sys
-from PySide6.QtCore import QSettings, QStandardPaths, Qt
-from PySide6.QtGui import QColor, QPen
-from PySide6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QInputDialog,
-    QGraphicsScene, QGraphicsView, QLabel, QPushButton, QVBoxLayout, QMessageBox)
+from PySide6.QtCore import QSettings, QStandardPaths, Qt, QUrl
+from PySide6.QtGui import QColor, QDesktopServices, QPen
+from PySide6.QtWidgets import (QCheckBox, QDialog, QFileDialog, QHBoxLayout, QInputDialog,
+    QGraphicsScene, QGraphicsView, QLabel, QPushButton, QScrollArea, QStackedWidget,
+    QVBoxLayout, QWidget, QMessageBox)
 from .core import Library
 from .folder_recommendations import recommend_folders
 
@@ -48,10 +50,30 @@ def setup_library(fresh_test=False):
     dialog = QDialog()
     dialog.setWindowTitle('빈 시험용 Library 시작하기' if fresh_test else '내 Library 시작하기')
     layout = QVBoxLayout(dialog)
+    dialog.resize(640, 540)
+    step_label = QLabel()
+    layout.addWidget(step_label)
+    pages = QStackedWidget()
+    layout.addWidget(pages, 1)
+    location_page = QWidget()
+    location_layout = QVBoxLayout(location_page)
+    pages.addWidget(location_page)
+    sources_page = QWidget()
+    sources_layout = QVBoxLayout(sources_page)
+    sources_scroll = QScrollArea()
+    sources_scroll.setWidgetResizable(True)
+    sources_scroll.setWidget(sources_page)
+    pages.addWidget(sources_scroll)
+    ai_page = QWidget()
+    ai_layout = QVBoxLayout(ai_page)
+    pages.addWidget(ai_page)
+    review_page = QWidget()
+    review_layout = QVBoxLayout(review_page)
+    pages.addWidget(review_page)
     if fresh_test:
         info = QLabel('기존 Library는 그대로 둡니다. 이번 시험만 사용할 빈 Library와 작업 공간을 만듭니다.\n자료 폴더는 직접 선택해 주세요.')
         info.setWordWrap(True)
-        layout.addWidget(info)
+        location_layout.addWidget(info)
     documents = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
     default_library, default_para = default_storage_paths(documents, test_root)
     folder = QPushButton(str(default_library))
@@ -60,20 +82,21 @@ def setup_library(fresh_test=False):
         if value:
             folder.setText(value)
     folder.clicked.connect(choose)
-    layout.addWidget(QLabel('자료를 보관할 위치'))
-    layout.addWidget(folder)
+    location_layout.addWidget(QLabel('자료를 보관할 위치'))
+    location_layout.addWidget(folder)
     workspace = QPushButton(str(default_para))
     def choose_workspace():
         value = QFileDialog.getExistingDirectory(dialog, '작업 공간 선택', str(Path(documents)))
         if value:
             workspace.setText(value)
     workspace.clicked.connect(choose_workspace)
-    layout.addWidget(QLabel('앞으로 작업할 PARA 공간 · 나중에 바꿀 수 있습니다'))
-    layout.addWidget(workspace)
+    location_layout.addWidget(QLabel('앞으로 작업할 PARA 공간 · 나중에 바꿀 수 있습니다'))
+    location_layout.addWidget(workspace)
     location_hint = QLabel('같은 폴더를 골라도 Library와 작업 공간은 그 안에 별도 하위 폴더로 만듭니다.')
     location_hint.setWordWrap(True)
-    layout.addWidget(location_hint)
-    layout.addWidget(QLabel('처음 살펴볼 폴더를 고르세요. 선택한 폴더의 하위 파일도 포함됩니다.'))
+    location_layout.addWidget(location_hint)
+    location_layout.addStretch()
+    sources_layout.addWidget(QLabel('처음 살펴볼 폴더를 고르세요. 선택한 폴더의 하위 파일도 포함됩니다.'))
     sources = []
     seen = set()
     for key in ('DownloadLocation', 'DocumentsLocation', 'DesktopLocation'):
@@ -82,7 +105,7 @@ def setup_library(fresh_test=False):
             seen.add(str(Path(path).resolve()).casefold())
             check = QCheckBox(path)
             check.setChecked(not fresh_test)
-            layout.addWidget(check)
+            sources_layout.addWidget(check)
             sources.append(check)
     extra = QPushButton('다른 폴더 추가')
     def add_path(value):
@@ -91,12 +114,12 @@ def setup_library(fresh_test=False):
         seen.add(str(Path(value).resolve()).casefold())
         check = QCheckBox(str(value))
         check.setChecked(True)
-        layout.insertWidget(layout.indexOf(extra), check)
+        sources_layout.insertWidget(sources_layout.indexOf(extra), check)
         sources.append(check)
     def add_folder():
         add_path(QFileDialog.getExistingDirectory(dialog, '처음 살펴볼 폴더 추가'))
     extra.clicked.connect(add_folder)
-    layout.addWidget(extra)
+    sources_layout.addWidget(extra)
     recommend = QPushButton('활동 폴더 추천받기')
     def suggest_folder():
         parent = QFileDialog.getExistingDirectory(dialog, '폴더 후보를 살펴볼 위치 선택')
@@ -118,7 +141,7 @@ def setup_library(fresh_test=False):
             (' 일부만 확인했습니다.' if limited else '')+'\n추가할 폴더를 고르세요.',names,0,False)
         if ok:add_path(found[names.index(choice)][0])
     recommend.clicked.connect(suggest_folder)
-    layout.addWidget(recommend)
+    sources_layout.addWidget(recommend)
     exclusions = []
     exclude_button = QPushButton('수집에서 제외할 하위 폴더 추가')
     def add_exclusion():
@@ -126,26 +149,83 @@ def setup_library(fresh_test=False):
         if value and Path(value).resolve() not in [Path(c.text()).resolve() for c in exclusions]:
             check = QCheckBox(str(Path(value).resolve()))
             check.setChecked(True)
-            layout.insertWidget(layout.indexOf(exclude_button) + 1 + len(exclusions), check)
+            sources_layout.insertWidget(sources_layout.indexOf(exclude_button) + 1 + len(exclusions), check)
             exclusions.append(check)
     exclude_button.clicked.connect(add_exclusion)
-    layout.addWidget(exclude_button)
+    sources_layout.addWidget(exclude_button)
     exclude_hint = QLabel('프로그램·게임·개인 폴더는 여기서 빼세요. 체크를 풀면 제외 목록에서 빠집니다.')
     exclude_hint.setWordWrap(True)
-    layout.addWidget(exclude_hint)
+    sources_layout.addWidget(exclude_hint)
+    sources_layout.addStretch()
     explanation = QLabel('선택한 폴더의 파일을 처음에 읽고 개인 Library에 보관합니다. 원래 파일은 검토 전에는 옮기지 않습니다. 이후 PARA 위치를 살펴보고 이동하거나 원본을 유지한 채 복사할 수 있습니다.')
     explanation.setWordWrap(True)
-    layout.addWidget(explanation)
+    review_layout.addWidget(explanation)
     ai_auto = QCheckBox('선택한 폴더의 새 기록을 Codex에 보내 자동으로 정리')
     ai_auto.setChecked(not fresh_test)
-    layout.addWidget(ai_auto)
+    ai_status = QLabel()
+    ai_status.setWordWrap(True)
+    ai_layout.addWidget(ai_status)
+    ai_layout.addWidget(ai_auto)
+    ai_help = QPushButton('Codex 설치 안내 열기')
+    ai_help.clicked.connect(lambda: QDesktopServices.openUrl(QUrl('https://developers.openai.com/codex/cli/')))
+    ai_layout.addWidget(ai_help)
+    ai_check = QPushButton('설치 상태 다시 확인')
+    def check_ai():
+        installed = bool(shutil.which('codex.exe') or shutil.which('codex'))
+        ai_status.setText('Codex 실행 도구가 설치되어 있습니다. 계정 로그인과 OI Status 연결은 첫 정리 때 확인합니다.'
+                          if installed else 'Codex 실행 도구를 찾지 못했습니다. AI 없이 자료를 먼저 모으거나 설치 안내를 열 수 있습니다.')
+        if not installed:
+            ai_auto.setChecked(False)
+        ai_auto.setEnabled(installed)
+    ai_check.clicked.connect(check_ai)
+    ai_layout.addWidget(ai_check)
+    check_ai()
     login_auto = QCheckBox('Windows 로그인 때 앱을 열어 수집·정리')
     login_auto.setChecked(not fresh_test)
-    layout.addWidget(login_auto)
-    buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-    layout.addWidget(buttons)
-    buttons.accepted.connect(dialog.accept)
-    buttons.rejected.connect(dialog.reject)
+    review_layout.addWidget(login_auto)
+    review_summary = QLabel()
+    review_summary.setWordWrap(True)
+    review_layout.insertWidget(0, review_summary)
+    ai_layout.addStretch()
+    review_layout.addStretch()
+    previous = QPushButton('이전')
+    cancel = QPushButton('취소')
+    next_step = QPushButton('다음')
+    navigation = QHBoxLayout()
+    navigation.addWidget(previous)
+    navigation.addStretch()
+    navigation.addWidget(cancel)
+    navigation.addWidget(next_step)
+    layout.addLayout(navigation)
+    step_names = ('1/4 · 작업 공간', '2/4 · 자료 폴더', '3/4 · AI 정리', '4/4 · 확인하고 시작')
+    def update_step():
+        index = pages.currentIndex()
+        step_label.setText(step_names[index])
+        previous.setEnabled(index > 0)
+        next_step.setText('첫 자료 수집 시작' if index == 3 else '다음')
+        if index == 3:
+            chosen = [Path(item.text()).name for item in sources if item.isChecked()]
+            excluded = sum(item.isChecked() for item in exclusions)
+            review_summary.setText(
+                f'Library: {folder.text()}\nPARA 작업 공간: {workspace.text()}\n'
+                f'살펴볼 폴더: {", ".join(chosen) if chosen else "선택 안 함"}\n'
+                f'제외할 폴더: {excluded}개\n'
+                f'AI 자동 정리: {"Codex 사용" if ai_auto.isChecked() else "사용 안 함"}')
+    def go_next():
+        if pages.currentIndex() == 3:
+            dialog.accept()
+        else:
+            pages.setCurrentIndex(pages.currentIndex() + 1)
+            if pages.currentIndex() == 2:
+                check_ai()
+            update_step()
+    def go_previous():
+        pages.setCurrentIndex(pages.currentIndex() - 1)
+        update_step()
+    previous.clicked.connect(go_previous)
+    next_step.clicked.connect(go_next)
+    cancel.clicked.connect(dialog.reject)
+    update_step()
     while dialog.exec():
         selected_location = Path(folder.text()).resolve()
         selected_managed = Path(workspace.text()).resolve()
