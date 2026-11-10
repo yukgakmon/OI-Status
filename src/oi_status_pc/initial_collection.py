@@ -6,11 +6,10 @@ import shutil
 from pathlib import Path
 
 from .core import now, uid
+from .capture_filters import SKIPPED_DIRS, skip_dir, skip_file
 
 MAX_FILES_PER_CHUNK = 100
 MAX_BYTES_PER_CHUNK = 16 * 1024 * 1024
-SKIPPED_SUFFIXES = {'.exe', '.msi', '.tmp', '.part', '.crdownload'}
-SKIPPED_DIRS = {'.git', 'node_modules', '__pycache__'}
 
 
 def _free_bytes(path):
@@ -26,7 +25,7 @@ def _chunks_in_folder(directory, files):
     chunk, bytes_in_chunk = [], 0
     for name in sorted(files):
         path = Path(directory) / name
-        if path.is_symlink() or path.suffix.lower() in SKIPPED_SUFFIXES or name.startswith('~$'):
+        if skip_file(path):
             continue
         try:
             size = path.stat().st_size
@@ -45,21 +44,47 @@ def _chunks_in_folder(directory, files):
 
 def ensure_plan(library, root, progress=None):
     db = library.db
+    base = Path(root['location'])
     existing = db.execute('SELECT * FROM pc_initial_collection WHERE root_id=?',
                           (root['id'],)).fetchone()
     if existing:
+        if existing['state'] == 'planned':
+            excluded = library.excluded_capture_dirs(root)
+            with db:
+                for chunk in db.execute('SELECT * FROM pc_initial_chunk WHERE root_id=? AND state=?',
+                                        (root['id'], 'pending')).fetchall():
+                    directory = base if chunk['relative_dir'] == '.' else base / chunk['relative_dir']
+                    if (any(part in SKIPPED_DIRS for part in Path(chunk['relative_dir']).parts) or
+                            any(directory.resolve().is_relative_to(path) for path in excluded)):
+                        db.execute('DELETE FROM pc_initial_chunk WHERE id=?', (chunk['id'],))
+                        continue
+                    names = [name for name in json.loads(chunk['file_names_json'])
+                             if not skip_file(directory / name)]
+                    if not names:
+                        db.execute('DELETE FROM pc_initial_chunk WHERE id=?', (chunk['id'],))
+                        continue
+                    bytes_count = 0
+                    for name in names:
+                        try:
+                            bytes_count += (directory / name).stat().st_size
+                        except OSError:
+                            pass
+                    db.execute('UPDATE pc_initial_chunk SET file_names_json=?,planned_files=?,planned_bytes=? WHERE id=?',
+                               (json.dumps(names, ensure_ascii=False), len(names), bytes_count, chunk['id']))
+                totals = db.execute('SELECT COALESCE(SUM(planned_files),0),COALESCE(SUM(planned_bytes),0) '
+                                    'FROM pc_initial_chunk WHERE root_id=?', (root['id'],)).fetchone()
+                db.execute('UPDATE pc_initial_collection SET planned_files=?,planned_bytes=? WHERE root_id=?',
+                           (*totals, root['id']))
+            existing = db.execute('SELECT * FROM pc_initial_collection WHERE root_id=?',
+                                  (root['id'],)).fetchone()
         return existing
-    base = Path(root['location'])
     _notify(progress, phase='planning', root=str(base), done_files=0, total_files=0)
     chunks = []
     seen_folders = 0
     seen_files = 0
     excluded = library.excluded_capture_dirs(root)
     for directory, dirs, files in os.walk(base, followlinks=False):
-        dirs[:] = sorted(d for d in dirs if d not in SKIPPED_DIRS and
-                         not (Path(directory) / d).is_symlink() and
-                         not any((Path(directory) / d).resolve().is_relative_to(skip)
-                                 for skip in excluded))
+        dirs[:] = sorted(d for d in dirs if not skip_dir(Path(directory) / d, excluded))
         relative = Path(directory).relative_to(base).as_posix()
         for names, byte_count in _chunks_in_folder(directory, files):
             chunks.append((uid(), root['id'], relative, json.dumps(names, ensure_ascii=False),
@@ -107,7 +132,8 @@ def collect_root(library, root, workspace, recovery, trigger, progress=None):
         batch_id, chunk_errors = None, []
         for name in json.loads(chunk['file_names_json']):
             path = directory / name
-            if any(path.resolve().is_relative_to(skip) for skip in excluded) or not path.exists():
+            if (any(path.resolve().is_relative_to(skip) for skip in excluded) or
+                    not path.exists() or skip_file(path)):
                 # A file removed after planning has no bytes to collect.
                 continue
             try:

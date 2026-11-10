@@ -74,6 +74,7 @@ class Window(QMainWindow):
             settings.addAction(control.text(),control.click)
             control.hide()
         settings.addAction('활동 폴더 추천', self.recommend_source)
+        settings.addAction('수집 제외 폴더 관리', self.manage_capture_exclusions)
         settings.addAction('첫 자료 정리 다시 보기', self.show_first_use)
         settings.addAction('PARA 작업 공간에 자료 배치', self.review_managed_workspace)
         settings.addAction('미완료 자료 배치 다시 시도', self.retry_managed_files)
@@ -797,6 +798,28 @@ class Window(QMainWindow):
         if folder and QMessageBox.question(self,'폴더 접근 동의',folder+'\n하위 폴더의 파일을 읽고 개인 저장소에 복사합니다.\n설치·임시 파일, .git, node_modules는 제외합니다.\nCodex 자동 처리를 켜면 캡처한 파일 내용과 이미지가 Codex로 전달됩니다.\n동의하시겠습니까?')==QMessageBox.StandardButton.Yes:
             try:self.lib.add_source(folder,True)
             except Exception as exc:QMessageBox.warning(self,'등록 실패',str(exc))
+    def manage_capture_exclusions(self):
+        if self.worker and self.worker.isRunning():
+            QMessageBox.information(self, '수집 중', '현재 수집이 끝나거나 앱을 다시 연 뒤 제외 폴더를 변경하세요.')
+            return
+        while True:
+            excluded = self.lib.capture_exclusions()
+            labels = ['새 제외 폴더 추가'] + [str(path) for path in excluded]
+            choice, ok = QInputDialog.getItem(self, '수집 제외 폴더',
+                '제외할 하위 폴더를 추가하거나 기존 항목을 골라 해제하세요.\n'
+                '이미 가져온 파일은 이 설정으로 삭제되지 않습니다.', labels, 0, False)
+            if not ok:
+                return
+            try:
+                if choice == labels[0]:
+                    folder = QFileDialog.getExistingDirectory(self, '수집에서 제외할 하위 폴더 선택')
+                    if not folder:
+                        return
+                    self.lib.set_capture_exclusions([*excluded, Path(folder)])
+                else:
+                    self.lib.set_capture_exclusions([path for path in excluded if str(path) != choice])
+            except (OSError, ValueError) as exc:
+                QMessageBox.warning(self, '제외 폴더 설정', str(exc))
     def recommend_source(self):
         parent=QFileDialog.getExistingDirectory(self,'활동이 많은 폴더를 살펴볼 범위 선택')
         if not parent:return

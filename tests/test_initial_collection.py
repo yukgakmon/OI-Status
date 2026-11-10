@@ -59,6 +59,53 @@ class InitialCollectionTests(unittest.TestCase):
             finally:
                 lib.db.close()
 
+    def test_desktop_exclusions_skip_launchers_and_selected_program_folders(self):
+        with tempfile.TemporaryDirectory(prefix='oi_desktop_exclusions_') as tmp:
+            root = Path(tmp)
+            desktop = root / 'Desktop'
+            program = desktop / 'program files'
+            notes = desktop / 'notes'
+            program.mkdir(parents=True)
+            notes.mkdir()
+            (program / 'config.json').write_text('{}', encoding='utf-8')
+            (program / 'readme.txt').write_text('installer readme', encoding='utf-8')
+            (desktop / 'app.lnk').write_text('shortcut', encoding='utf-8')
+            (desktop / 'desktop.ini').write_text('system', encoding='utf-8')
+            (desktop / 'memo.txt').write_text('work memo', encoding='utf-8')
+            (notes / 'plan.md').write_text('plan', encoding='utf-8')
+            lib = Library(root / 'Library')
+            try:
+                lib.add_source(desktop, consent=True)
+                lib.set_capture_exclusions([program])
+                self.assertEqual(lib.capture('startup'), ('2개 파일 반영', []))
+                (program / 'config.json').write_text('{"changed":true}', encoding='utf-8')
+                (notes / 'plan.md').write_text('updated plan', encoding='utf-8')
+                self.assertEqual(lib.capture('manual'), ('1개 파일 반영', []))
+                paths = [row[0] for row in lib.db.execute('SELECT path FROM pc_snapshot')]
+                self.assertTrue(all(not Path(path).is_relative_to(program) for path in paths))
+            finally:
+                lib.db.close()
+
+    def test_exclusion_reduces_an_existing_unfinished_plan(self):
+        from oi_status_pc.initial_collection import ensure_plan
+        with tempfile.TemporaryDirectory(prefix='oi_exclusion_replan_') as tmp:
+            root = Path(tmp)
+            desktop = root / 'Desktop'
+            program = desktop / 'large program'
+            program.mkdir(parents=True)
+            (program / 'data.txt').write_text('program data', encoding='utf-8')
+            (desktop / 'memo.txt').write_text('memo', encoding='utf-8')
+            lib = Library(root / 'Library')
+            try:
+                lib.add_source(desktop, consent=True)
+                source = lib.db.execute('SELECT * FROM source_root').fetchone()
+                self.assertEqual(ensure_plan(lib, source)['planned_files'], 2)
+                lib.set_capture_exclusions([program])
+                self.assertEqual(lib.capture('startup'), ('1개 파일 반영', []))
+                self.assertEqual(lib.db.execute('SELECT planned_files FROM pc_initial_collection').fetchone()[0], 1)
+            finally:
+                lib.db.close()
+
     def test_parent_and_child_sources_are_collected_once_each(self):
         with tempfile.TemporaryDirectory(prefix='oi_nested_sources_') as tmp:
             root = Path(tmp)

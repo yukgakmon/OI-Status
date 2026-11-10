@@ -10,6 +10,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.request import Request, urlopen
+from .capture_filters import skip_dir, skip_file
 
 def uid():
     return str(uuid.uuid4())
@@ -75,7 +76,30 @@ class Library:
             other = Path(row['location']).resolve()
             if row['id'] != root['id'] and other.is_relative_to(base) and other != base:
                 excluded.append(other)
+        saved = self.db.execute("SELECT value FROM pc_setting WHERE key='capture_excluded_dirs'").fetchone()
+        for item in json.loads(saved[0]) if saved else []:
+            path = Path(item).resolve()
+            if path.is_relative_to(base) and path != base:
+                excluded.append(path)
         return tuple(excluded)
+
+    def capture_exclusions(self):
+        saved = self.db.execute("SELECT value FROM pc_setting WHERE key='capture_excluded_dirs'").fetchone()
+        return [Path(item) for item in json.loads(saved[0])] if saved else []
+
+    def set_capture_exclusions(self, paths):
+        roots = [Path(row[0]).resolve() for row in self.db.execute(
+            'SELECT location FROM source_root WHERE enabled=1')]
+        cleaned = []
+        for path in paths:
+            path = Path(path).resolve()
+            if not path.is_dir() or not any(path != root and path.is_relative_to(root) for root in roots):
+                raise ValueError(f'수집 대상의 하위 폴더만 제외할 수 있습니다: {path}')
+            if path not in cleaned:
+                cleaned.append(path)
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO pc_setting VALUES ('capture_excluded_dirs',?)",
+                            (json.dumps([str(path) for path in cleaned], ensure_ascii=False),))
 
     def project(self, name, criterion, kind='Project'):
         if not name.strip() or not criterion.strip():
@@ -189,13 +213,10 @@ class Library:
                 continue
             excluded = self.excluded_capture_dirs(root)
             for directory, dirs, files in os.walk(base, followlinks=False):
-                dirs[:] = [d for d in dirs if d not in {'.git','node_modules','__pycache__'}
-                           and not (Path(directory)/d).is_symlink()
-                           and not any((Path(directory)/d).resolve().is_relative_to(skip)
-                                       for skip in excluded)]
+                dirs[:] = [d for d in dirs if not skip_dir(Path(directory)/d, excluded)]
                 for name in files:
                     path = Path(directory)/name
-                    if path.is_symlink() or path.suffix.lower() in {'.exe','.msi','.tmp','.part','.crdownload'} or name.startswith('~$'):
+                    if skip_file(path):
                         continue
                     try:
                         batch_id, added = self._stage_changed_file(

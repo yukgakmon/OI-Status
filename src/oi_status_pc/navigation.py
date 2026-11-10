@@ -113,6 +113,20 @@ def setup_library(fresh_test=False):
         if ok:add_path(found[names.index(choice)][0])
     recommend.clicked.connect(suggest_folder)
     layout.addWidget(recommend)
+    exclusions = []
+    exclude_button = QPushButton('수집에서 제외할 하위 폴더 추가')
+    def add_exclusion():
+        value = QFileDialog.getExistingDirectory(dialog, '가져오지 않을 폴더 선택')
+        if value and Path(value).resolve() not in [Path(c.text()).resolve() for c in exclusions]:
+            check = QCheckBox(str(Path(value).resolve()))
+            check.setChecked(True)
+            layout.insertWidget(layout.indexOf(exclude_button) + 1 + len(exclusions), check)
+            exclusions.append(check)
+    exclude_button.clicked.connect(add_exclusion)
+    layout.addWidget(exclude_button)
+    exclude_hint = QLabel('프로그램·게임·개인 폴더는 여기서 빼세요. 체크를 풀면 제외 목록에서 빠집니다.')
+    exclude_hint.setWordWrap(True)
+    layout.addWidget(exclude_hint)
     explanation = QLabel('선택한 폴더의 파일을 처음에 읽고 개인 Library에 보관합니다. 원래 파일은 검토 전에는 옮기지 않습니다. 이후 PARA 위치를 살펴보고 이동하거나 원본을 유지한 채 복사할 수 있습니다.')
     explanation.setWordWrap(True)
     layout.addWidget(explanation)
@@ -149,6 +163,11 @@ def setup_library(fresh_test=False):
         if any(not path.is_dir() for path in paths):
             QMessageBox.warning(dialog,'폴더 확인','선택한 자료 폴더 중 접근할 수 없는 위치가 있습니다.')
             continue
+        excluded_paths = [Path(c.text()).resolve() for c in exclusions if c.isChecked()]
+        if any(not any(excluded != source and excluded.is_relative_to(source) for source in paths)
+               for excluded in excluded_paths):
+            QMessageBox.warning(dialog,'제외 폴더 확인','수집 대상으로 선택한 폴더의 하위 폴더만 제외할 수 있습니다.')
+            continue
         if (location, managed) != (selected_location, selected_managed):
             QMessageBox.information(dialog,'폴더 자동 분리',
                 f'Library 저장소: {location}\nPARA 작업 공간: {managed}\n'
@@ -159,6 +178,7 @@ def setup_library(fresh_test=False):
             for path in paths:
                 if path not in existing:
                     lib.add_source(path, consent=True)
+            lib.set_capture_exclusions(excluded_paths)
         except (OSError, ValueError) as exc:
             QMessageBox.warning(dialog,'설정 확인',str(exc))
             continue
