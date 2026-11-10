@@ -399,7 +399,7 @@ class Window(QMainWindow):
         else:
             project_id=projects[labels.index(choice)]['id']
         saved=self.lib.db.execute("SELECT value FROM pc_setting WHERE key='managed_workspace_root'").fetchone()
-        default=Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation))/'workspace'
+        default=Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation))/'workspace'/'PARA'
         manager=ManagedWorkspace(self.lib)
         try:
             root=manager._workspace_root(saved[0] if saved else default)
@@ -1344,7 +1344,7 @@ class Window(QMainWindow):
         layout=QVBoxLayout(dialog)
         layout.addWidget(QLabel('제안된 위치와 원본 처리 방식을 확인하세요. 보류한 파일은 다음에도 검토할 수 있습니다.'))
         saved=self.lib.db.execute("SELECT value FROM pc_setting WHERE key='managed_workspace_root'").fetchone()
-        default=Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation))/'workspace'
+        default=Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation))/'workspace'/'PARA'
         destination=QPushButton(saved[0] if saved else str(default))
         def choose_workspace():
             chosen=QFileDialog.getExistingDirectory(dialog,'PARA 작업 공간 선택',str(destination.text()))

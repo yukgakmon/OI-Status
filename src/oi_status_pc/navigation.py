@@ -34,6 +34,11 @@ def storage_paths(library_choice, workspace_choice):
     return library, workspace
 
 
+def default_storage_paths(documents, test_root=None):
+    base = Path(test_root) / 'workspace' if test_root else Path(documents) / 'workspace'
+    return base / 'Library', base / 'PARA'
+
+
 def setup_library(fresh_test=False):
     settings = QSettings('OI', 'OI Status')
     saved = None if fresh_test else settings.value('library')
@@ -47,7 +52,9 @@ def setup_library(fresh_test=False):
         info = QLabel('기존 Library는 그대로 둡니다. 이번 시험만 사용할 빈 Library와 작업 공간을 만듭니다.\n자료 폴더는 직접 선택해 주세요.')
         info.setWordWrap(True)
         layout.addWidget(info)
-    folder = QPushButton(str(test_root / 'library' if fresh_test else Path.home() / 'OI Library'))
+    documents = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
+    default_library, default_para = default_storage_paths(documents, test_root)
+    folder = QPushButton(str(default_library))
     def choose():
         value = QFileDialog.getExistingDirectory(dialog, '보관함 선택')
         if value:
@@ -55,8 +62,7 @@ def setup_library(fresh_test=False):
     folder.clicked.connect(choose)
     layout.addWidget(QLabel('자료를 보관할 위치'))
     layout.addWidget(folder)
-    documents = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
-    workspace = QPushButton(str(test_root / 'workspace' if fresh_test else Path(documents) / 'workspace'))
+    workspace = QPushButton(str(default_para))
     def choose_workspace():
         value = QFileDialog.getExistingDirectory(dialog, '작업 공간 선택', str(Path(documents)))
         if value:
@@ -174,6 +180,7 @@ def setup_library(fresh_test=False):
                 '수집 대상 안의 Library 저장소는 자동으로 제외합니다.')
         lib = Library(location)
         try:
+            managed.mkdir(parents=True, exist_ok=True)
             existing = {Path(r[0]) for r in lib.db.execute('SELECT location FROM source_root WHERE enabled=1')}
             for path in paths:
                 if path not in existing:

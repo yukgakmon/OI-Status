@@ -14,7 +14,7 @@ from unittest.mock import patch
 from PySide6.QtCore import QSettings, QStandardPaths
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 
-from oi_status_pc.navigation import setup_library, storage_paths
+from oi_status_pc.navigation import default_storage_paths, setup_library, storage_paths
 
 
 class FixedClock:
@@ -26,6 +26,13 @@ class FixedClock:
 class FreshTestProfileTest(unittest.TestCase):
     def setUp(self):
         self.app = QApplication.instance() or QApplication([])
+
+    def test_default_locations_share_workspace_parent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            documents = Path(tmp) / 'Documents'
+            library, para = default_storage_paths(documents)
+            self.assertEqual(library, documents / 'workspace' / 'Library')
+            self.assertEqual(para, documents / 'workspace' / 'PARA')
 
     def test_overlapping_storage_choices_get_separate_children(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -56,8 +63,9 @@ class FreshTestProfileTest(unittest.TestCase):
                     QDialog, 'exec', return_value=1), patch(
                     'oi_status_pc.navigation.datetime', FixedClock):
                 home = Path(setup_library(fresh_test=True))
-            self.assertEqual(home, root / 'OI Status Test' / '20261110_120000_000000' / 'library')
+            self.assertEqual(home, root / 'OI Status Test' / '20261110_120000_000000' / 'workspace' / 'Library')
             self.assertTrue((home / 'originals' / '.git').is_dir())
+            self.assertTrue((home.parent / 'PARA').is_dir())
             with closing(sqlite3.connect(home / 'library.sqlite3')) as db:
                 self.assertEqual(db.execute('SELECT COUNT(*) FROM source_root').fetchone()[0], 0)
                 self.assertEqual(db.execute(
@@ -66,13 +74,13 @@ class FreshTestProfileTest(unittest.TestCase):
                     "SELECT value FROM pc_setting WHERE key='codex_auto_consent'").fetchone()[0], 'no')
                 self.assertEqual(db.execute(
                     "SELECT value FROM pc_setting WHERE key='managed_workspace_root'").fetchone()[0],
-                    str(home.parent / 'workspace'))
+                    str(home.parent / 'PARA'))
         self.assertEqual(QSettings('OI', 'OI Status').value('library'), saved)
 
     def test_existing_data_folder_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            home = root / 'OI Status Test' / '20261110_120000_000000' / 'library'
+            home = root / 'OI Status Test' / '20261110_120000_000000' / 'workspace' / 'Library'
             home.mkdir(parents=True)
             (home / 'existing.txt').write_text('keep', encoding='utf-8')
             with patch.object(Path, 'home', return_value=root), patch.object(
