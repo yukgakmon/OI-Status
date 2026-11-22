@@ -196,6 +196,12 @@ _group_schema['properties']['content_ids'] = {'type': 'array', 'items': {'type':
 
 def validate_content_evidence(result, batch, calls):
     """A content claim must have a successful matching body or visual read."""
+    allowed = read_content_ids(batch, calls)
+    if any(not set(group['content_ids']) <= allowed for group in result['groups']):
+        raise ValueError('첫 PARA 제안의 본문 근거가 실제 MCP 조회와 일치하지 않습니다.')
+
+
+def read_content_ids(batch, calls):
     by_id = {entry.id: entry for entry in batch.entries if entry.action == 'content_on_demand'}
     allowed = set()
     for tool, rid in calls:
@@ -207,8 +213,55 @@ def validate_content_evidence(result, batch, calls):
                     'get_image' if ext in ('.png', '.jpg', '.jpeg', '.webp') else 'get_file_change')
         if tool == expected:
             allowed.add(rid)
-    if any(not set(group['content_ids']) <= allowed for group in result['groups']):
-        raise ValueError('첫 PARA 제안의 본문 근거가 실제 MCP 조회와 일치하지 않습니다.')
+    return allowed
+
+
+def hold_unread_evidence(result, data, unread):
+    folders = {folder['id']: {row[0] for row in folder['files']} for folder in data['folders']}
+    remaining = []
+    for group in result['groups']:
+        whole = set().union(*(folders[key] for key in group['folder_ids'] if key in folders))
+        group['file_ids'] = [rid for rid in group['file_ids'] if rid not in unread]
+        group['except_ids'] = sorted(set(group['except_ids']) | (unread & whole))
+        if unread.intersection(group.get('content_ids', ())):
+            group['content_ids'] = [rid for rid in group['content_ids'] if rid not in unread]
+            group['reason'] = '파일 목록에 근거한 연결 제안 · 지정한 본문은 확인 필요'
+        if group['file_ids'] or whole - set(group['except_ids']):
+            remaining.append(group)
+    result['groups'] = remaining
+
+
+def evidence_diagnostics(events, trace_path, stderr=b''):
+    stages = Counter()
+    if trace_path.is_file():
+        for line in trace_path.read_text(encoding='utf-8').splitlines():
+            event = json.loads(line)
+            stages[event['status']] += 1
+    if events.is_file():
+        for line in events.read_text(encoding='utf-8').splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            item = event.get('item', {})
+            if item.get('type') != 'mcp_tool_call' or item.get('server') != 'oi_replay':
+                continue
+            if event.get('type') == 'item.started':
+                stages['host_attempt'] += 1
+            if event.get('type') != 'item.completed':
+                continue
+            detail = json.dumps([item.get('error'), item.get('result') if item.get('status') !=
+                                'completed' or (item.get('result') or {}).get('isError') else None]).lower()
+            if any(token in detail for token in ('approval', 'approve', 'user denied')):
+                stages['host_approval_signal'] += 1
+            if item.get('status') != 'completed' or item.get('error') or (item.get('result') or {}).get('isError'):
+                stages['host_tool_error'] += 1
+            else:
+                stages['host_tool_success'] += 1
+    host_error = stderr.decode('utf-8', errors='replace').lower()
+    if 'mcp' in host_error and any(word in host_error for word in ('startup failed', 'handshake', 'failed to start')):
+        stages['host_startup_signal'] += 1
+    return dict(stages)
 
 
 def payload(lib, batch):
@@ -244,7 +297,7 @@ def payload(lib, batch):
             'existing_spaces': relevant[:12]}
 
 
-def request(lib, batch, data, *, fixed=False, report_path=None):
+def request(lib, batch, data, *, fixed=False, report_path=None, required_ids=()):
     from .codex_drafts import audit_calls, save
 
     exe = shutil.which('codex.exe') or shutil.which('codex')
@@ -255,11 +308,18 @@ def request(lib, batch, data, *, fixed=False, report_path=None):
         raise RuntimeError('Codex CLI 설치와 로그인이 필요합니다.')
     model = os.environ.get('OI_CODEX_MODEL', 'gpt-5.6-sol')
     instructions = INSTRUCTIONS if fixed else ADAPTIVE_INSTRUCTIONS.format(credits=READ_CREDITS)
-    prompt = (instructions + json.dumps(data, ensure_ascii=False, separators=(',', ':'))).encode('utf-8')
+    required = set(required_ids)
+    if not required <= {entry.id for entry in batch.entries if entry.action == 'content_on_demand'}:
+        raise ValueError('필수 근거는 현재 묶음의 본문 조회 허용 자료만 지정할 수 있습니다.')
+    if required:
+        instructions += '\nrequired_evidence_ids의 본문을 최종 제안 전에 반드시 MCP로 확인한다. 조회하지 못하면 그 파일을 배정하지 않는다.\n'
+    payload_data = {**data, 'required_evidence_ids': sorted(required)} if required else data
+    prompt = (instructions + json.dumps(payload_data, ensure_ascii=False, separators=(',', ':'))).encode('utf-8')
     with tempfile.TemporaryDirectory() as temp:
         base = Path(temp)
         save(base / 'schema.json', SCHEMA if fixed else ADAPTIVE_SCHEMA)
-        args = ['-m', 'oi_status_pc.mcp_server', '--library', str(lib.home),
+        trace_path = base / 'mcp-trace.jsonl'
+        args = ['-m', 'oi_status_pc.mcp_server', '--library', str(lib.home), '--trace-file', str(trace_path),
                 *(['--evidence-budget', str(FIXED_EVIDENCE_LIMIT)] if fixed else
                   ['--read-credits', str(READ_CREDITS)])]
         for entry in batch.entries:
@@ -267,8 +327,11 @@ def request(lib, batch, data, *, fixed=False, report_path=None):
             if entry.action == 'content_on_demand':
                 args.extend(['--content-record-id', entry.id])
         src = str(Path(__file__).resolve().parents[1])
+        enabled_tools = ['get_file_change', 'get_pdf_info', 'get_pdf_page', 'get_image']
         config = ('{command=' + json.dumps(sys.executable) + ',args=' + json.dumps(args)
-                  + ',env={PYTHONPATH=' + json.dumps(src) + '}}')
+                  + ',env={PYTHONPATH=' + json.dumps(src) + '}'
+                  + ',enabled_tools=' + json.dumps(enabled_tools)
+                  + ',default_tools_approval_mode="approve"}')
         cmd = [str(exe), '-a', 'never', 'exec', '--ignore-user-config', '--ephemeral',
                '--skip-git-repo-check', '--sandbox', 'read-only', '-C', temp, '-m', model,
                '-c', 'mcp_servers.oi_replay=' + config, '--json',
@@ -277,18 +340,24 @@ def request(lib, batch, data, *, fixed=False, report_path=None):
         with (base / 'events').open('wb') as out:
             proc = subprocess.run(cmd, input=prompt, cwd=temp, stdout=out, stderr=subprocess.PIPE,
                                   timeout=900, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        diagnostics = evidence_diagnostics(base / 'events', trace_path, proc.stderr)
         if proc.returncode:
-            raise RuntimeError('첫 정리 Codex 실행 실패. 로그인, 모델 접근 및 사용량을 확인하세요.')
+            raise RuntimeError(f'첫 정리 Codex 실행 실패 (종료 {proc.returncode}, MCP 단계 {diagnostics})')
         calls = []
         audited = audit_calls(base / 'events', [{'id': e.id, 'ai_input_action': e.action}
                                                 for e in batch.entries], completed_calls=calls)
         result = json.loads((base / 'answer.json').read_text(encoding='utf-8'))
+        unread = required - read_content_ids(batch, calls)
+        if unread:
+            hold_unread_evidence(result, data, unread)
         if not fixed:
             validate_content_evidence(result, batch, calls)
         metrics = dict(at=now(), stage='first_para', model=model, prompt_bytes=len(prompt),
                        files=len(batch.entries), folders=len(data['folders']),
                        evidence_mode='fixed' if fixed else 'weighted',
                        evidence_budget=FIXED_EVIDENCE_LIMIT if fixed else READ_CREDITS,
+                       evidence_diagnostics=diagnostics, required_reads=len(required),
+                       required_unread=len(unread),
                        elapsed_seconds=round(time.perf_counter() - started, 3), **audited)
     if report_path is not None:
         with report_path.open('x', encoding='utf-8') as stream:

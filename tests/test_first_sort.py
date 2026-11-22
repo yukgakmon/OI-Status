@@ -131,3 +131,20 @@ class FirstSortTest(unittest.TestCase):
             JOIN record r ON r.id=l.record_id
         """))
         self.assertEqual(names, {'erd.md': 'DB 과제', 'DB과제_최종.md': 'TOEIC'})
+
+    def test_unread_required_file_is_held_without_losing_other_links(self):
+        self.write('work/clear.md')
+        self.write('work/final.md')
+        self.lib.capture()
+        batches, _ = first_sort.plan(self.lib, first_sort.waiting(self.lib.db).fetchall())
+        batch = batches[0]
+        data = first_sort.payload(self.lib, batch)
+        unread = next(entry.id for entry in batch.entries if entry.file == 'final.md')
+        result = {'groups': [dict(proposal('과제', folders=['f1']), content_ids=[unread])]}
+        first_sort.hold_unread_evidence(result, data, {unread})
+        first_sort.validate_content_evidence(result, batch, [])
+        self.assertEqual(first_sort.apply_proposals(self.lib, batch, data, result), 1)
+        self.assertEqual(self.lib.db.execute('SELECT record_id FROM para_link').fetchone()[0],
+                         next(entry.id for entry in batch.entries if entry.file == 'clear.md'))
+        self.assertEqual(self.lib.db.execute('SELECT state FROM pc_pending WHERE record_id=?',
+                                             (unread,)).fetchone()[0], 'initial_review')
