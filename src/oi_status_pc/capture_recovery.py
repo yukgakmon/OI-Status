@@ -81,18 +81,16 @@ class CaptureRecovery:
                 raise OSError(f"수집 임시 사본이 없어 복구를 멈췄습니다: {job['id']}")
         oid = batch['commit_oid'] or self._find_commit(batch_id)
         if oid:
-            self._check_commit(oid, jobs)
+            try:
+                self._check_commit(oid, jobs)
+            except OSError:
+                # A prior version may have committed only the non-ignored jobs.
+                # Complete the batch from its durable staged bytes without
+                # rewriting that earlier commit or asking for the source files.
+                oid = self._commit_staged_jobs(batch, jobs)
+                self._check_commit(oid, jobs)
         else:
-            for job in jobs:
-                payload = json.loads(job['payload_json'])
-                target = self.library.repo / payload['repo_path']
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(job['stage_path'], target)
-            self.library.git('add', '--all')
-            if self.library.git('diff', '--cached', '--name-only'):
-                self.library.git('commit', '-m',
-                                 f"{batch['trigger_kind']}: capture {len(jobs)} changed files [oi-capture:{batch_id}]")
-            oid = self.library.git('rev-parse', 'HEAD')
+            oid = self._commit_staged_jobs(batch, jobs)
             self._check_commit(oid, jobs)
         self.db.execute("UPDATE pc_capture_batch SET state='committed',commit_oid=? WHERE id=?",
                         (oid, batch_id))
@@ -100,6 +98,20 @@ class CaptureRecovery:
         self._finalize(batch, jobs, oid)
         self._clean_stage(batch_id)
         return len(jobs)
+
+    def _commit_staged_jobs(self, batch, jobs):
+        for job in jobs:
+            payload = json.loads(job['payload_json'])
+            target = self.library.repo / payload['repo_path']
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(job['stage_path'], target)
+        # The private originals repository captures app-selected files even when
+        # an imported .gitignore or a global ignore rule matches them.
+        self.library.git('add', '--all', '--force')
+        if self.library.git('diff', '--cached', '--name-only'):
+            self.library.git('commit', '-m',
+                             f"{batch['trigger_kind']}: capture {len(jobs)} changed files [oi-capture:{batch['id']}]")
+        return self.library.git('rev-parse', 'HEAD')
 
     def _find_commit(self, batch_id):
         # The normal Git branch keeps a commit reachable even when SQLite has not advanced.

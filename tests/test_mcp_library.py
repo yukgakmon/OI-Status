@@ -1,10 +1,13 @@
 import base64
 import io
+import json
 import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+from zipfile import ZipFile
 
 import pypdfium2 as pdfium
 from PIL import Image as PILImage
@@ -12,6 +15,8 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from oi_status_pc.core import Library
 from oi_status_pc.mcp_server import CapturedLibrary
+from oi_status_pc import codex_drafts
+from oi_status_pc.managed_workspace import ManagedWorkspace
 
 
 class McpLibraryTest(unittest.IsolatedAsyncioTestCase):
@@ -83,3 +88,57 @@ class McpLibraryTest(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(any(c.type == 'image' for c in visual.content))
                 error = await session.call_tool('get_pdf_page', {'record_id': 'unknown'})
                 self.assertTrue(error.isError)
+
+    async def test_captured_build_keeps_placement_and_enforces_mcp_input_policy(self):
+        build = self.source / 'App' / 'build'
+        build.mkdir(parents=True)
+        (build.parent / 'game.vcxproj').write_text('<Project />', encoding='utf-8')
+        (build / 'game.obj').write_bytes(b'intermediate')
+        (build / 'game.tlog').write_text('trace', encoding='utf-8')
+        (build / '.env').write_text('TOKEN=synthetic-private-value', encoding='utf-8')
+        (build / 'release.md').write_text('release evidence', encoding='utf-8')
+        with ZipFile(build / 'game-v1.zip', 'w') as archive:
+            archive.writestr('README.txt', 'artifact')
+        self.library.capture()
+        ids = {Path(row['path']).name: row['record_id'] for row in self.library.db.execute(
+            'SELECT path,record_id FROM pc_snapshot')}
+        batches = []
+
+        def capture_request(lib, batch, policy):
+            batches.append(codex_drafts.prepare_targets(lib, batch, policy))
+
+        with patch.object(codex_drafts, 'generate', side_effect=capture_request), patch(
+            'oi_status_pc.project_suggestions.suggest_links'), patch(
+            'oi_status_pc.project_suggestions.suggest', return_value=None
+        ):
+            codex_drafts.process_pending(self.library)
+        targets, summaries = next((targets, summaries) for targets, summaries in batches
+                                  if any(item['id'] == ids['game-v1.zip'] for item in targets))
+        self.assertEqual({item['file']: item['ai_input_action'] for item in targets},
+                         {'game-v1.zip': 'metadata_only', 'release.md': 'content_on_demand'})
+        self.assertEqual(summaries, [{'folder': 'App/build', 'file_count': 2}])
+        self.assertEqual({row['record_id'] for row in ManagedWorkspace(self.library).candidates()},
+                         set(ids.values()))
+        self.assertEqual(self.library.db.execute(
+            "SELECT COUNT(*) FROM pc_pending WHERE state='policy_skipped'").fetchone()[0], 3)
+        params = StdioServerParameters(command=sys.executable,
+            args=['-m', 'oi_status_pc.mcp_server', '--library', str(self.home)],
+            env={**os.environ, 'PYTHONPATH': str(Path(__file__).resolve().parents[1] / 'src')})
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                for filename in ('.env', 'game.obj', 'game-v1.zip'):
+                    with self.subTest(filename=filename):
+                        result = await session.call_tool('get_file_change', {'record_id': ids[filename]})
+                        self.assertTrue(result.isError)
+                result = await session.call_tool('get_file_change', {'record_id': ids['release.md']})
+                self.assertFalse(result.isError)
+                result = await session.call_tool('search_context', {'query': 'game-v1.zip'})
+                self.assertFalse(result.isError)
+                payload = result.structuredContent or json.loads(result.content[0].text)
+                item = payload['records'][0]
+                self.assertEqual(item['ai_input_action'], 'metadata_only')
+                self.assertNotIn('body', item)
+                result = await session.call_tool('search_context', {'query': '.env'})
+                payload = result.structuredContent or json.loads(result.content[0].text)
+                self.assertEqual(payload['total'], 0)

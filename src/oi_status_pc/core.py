@@ -46,9 +46,27 @@ class Library:
         self.db.commit()
         if not (self.repo / '.git').exists():
             self.git('init')
+        self._configure_git_repository()
+
+    def _configure_git_repository(self):
+        """Keep captured Git blobs byte-for-byte identical to staged files."""
+        attributes = self.repo / '.git' / 'info' / 'attributes'
+        rule = '* -text -filter -ident -working-tree-encoding'
+        attributes.parent.mkdir(parents=True, exist_ok=True)
+        existing = attributes.read_text(encoding='utf-8') if attributes.exists() else ''
+        lines = [line for line in existing.splitlines() if line != rule]
+        attributes.write_text('\n'.join([*lines, rule]) + '\n', encoding='utf-8')
+        if os.name == 'nt':
+            self.git('config', '--local', 'core.longpaths', 'true')
 
     def git(self, *args):
-        result = subprocess.run(['git','-c',f'safe.directory={self.repo.as_posix()}', '-c','core.autocrlf=false', '-c','user.name=OI Status','-c','user.email=local@oi.invalid',*args], cwd=self.repo, capture_output=True, check=True, creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        command = ['git','-c',f'safe.directory={self.repo.as_posix()}', '-c','core.autocrlf=false', '-c','user.name=OI Status','-c','user.email=local@oi.invalid',*args]
+        try:
+            result = subprocess.run(command, cwd=self.repo, capture_output=True, check=True,
+                                    creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        except subprocess.CalledProcessError as exc:
+            detail = exc.stderr.decode('utf-8', errors='replace').strip()
+            raise OSError(f"Git {args[0] if args else '명령'} 실패 (종료 코드 {exc.returncode}): {detail or '오류 출력 없음'}") from exc
         return result.stdout.decode('utf-8', errors='replace').strip()
 
     def add_source(self, path, consent=False):
@@ -170,7 +188,7 @@ class Library:
         prior = self.db.execute('SELECT file_item_id FROM file_location WHERE location=? AND active=1',
                                 (str(path),)).fetchone()
         origin = self.db.execute('SELECT value FROM pc_setting WHERE key=?',
-                                 ('origin:' + str(path),)).fetchone() if workspace else None
+                                 ('origin:' + str(path),)).fetchone()
         if batch_id is None:
             batch_id = recovery.start(trigger)
         recovery.stage(batch_id, data, {

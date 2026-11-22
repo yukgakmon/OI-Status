@@ -17,6 +17,21 @@ from oi_status_pc.managed_workspace import ManagedWorkspace
 
 
 class FirstUseFlowTest(unittest.TestCase):
+    def test_first_collection_has_visible_resume_action(self):
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory(prefix='oi_first_resume_button_') as tmp:
+            home = Path(tmp) / 'library'
+            lib = Library(home)
+            with lib.db:
+                lib.db.execute("INSERT OR REPLACE INTO pc_setting VALUES ('first_capture','yes')")
+            lib.db.close()
+            window = Window(home)
+            try:
+                self.assertFalse(window.first_use_resume.isHidden())
+                self.assertEqual(window.first_use_resume.text(), '첫 자료 수집 계속하기')
+            finally:
+                window.close()
+
     def test_new_project_uses_same_managed_workspace(self):
         app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory(prefix='oi_first_new_') as tmp:

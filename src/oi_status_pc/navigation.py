@@ -76,19 +76,32 @@ def setup_library(fresh_test=False):
         location_layout.addWidget(info)
     documents = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
     default_library, default_para = default_storage_paths(documents, test_root)
-    folder = QPushButton(str(default_library))
+    documents_path = Path(documents).resolve() if documents else None
+
+    def set_storage_path(button, value):
+        path = Path(value).resolve()
+        button.setProperty('storage_path', str(path))
+        button.setToolTip(str(path))
+        if documents_path is not None and path.is_relative_to(documents_path):
+            button.setText(str(Path('문서') / path.relative_to(documents_path)))
+        else:
+            button.setText(str(path))
+
+    folder = QPushButton()
+    set_storage_path(folder, default_library)
     def choose():
         value = QFileDialog.getExistingDirectory(dialog, '보관함 선택')
         if value:
-            folder.setText(value)
+            set_storage_path(folder, value)
     folder.clicked.connect(choose)
     location_layout.addWidget(QLabel('자료를 보관할 위치'))
     location_layout.addWidget(folder)
-    workspace = QPushButton(str(default_para))
+    workspace = QPushButton()
+    set_storage_path(workspace, default_para)
     def choose_workspace():
         value = QFileDialog.getExistingDirectory(dialog, '작업 공간 선택', str(Path(documents)))
         if value:
-            workspace.setText(value)
+            set_storage_path(workspace, value)
     workspace.clicked.connect(choose_workspace)
     location_layout.addWidget(QLabel('앞으로 작업할 PARA 공간 · 나중에 바꿀 수 있습니다'))
     location_layout.addWidget(workspace)
@@ -99,14 +112,16 @@ def setup_library(fresh_test=False):
     sources_layout.addWidget(QLabel('처음 살펴볼 폴더를 고르세요. 선택한 폴더의 하위 파일도 포함됩니다.'))
     sources = []
     seen = set()
-    for key in ('DownloadLocation', 'DocumentsLocation', 'DesktopLocation'):
+    for key, label in (('DownloadLocation', '다운로드'), ('DocumentsLocation', '문서'),
+                       ('DesktopLocation', '바탕화면')):
         path = QStandardPaths.writableLocation(getattr(QStandardPaths.StandardLocation, key))
         if path and Path(path).is_dir() and str(Path(path).resolve()).casefold() not in seen:
             seen.add(str(Path(path).resolve()).casefold())
-            check = QCheckBox(path)
+            check = QCheckBox(label)
+            check.setToolTip(str(path))
             check.setChecked(not fresh_test)
             sources_layout.addWidget(check)
-            sources.append(check)
+            sources.append((check, Path(path).resolve()))
     extra = QPushButton('다른 폴더 추가')
     def add_path(value):
         if not value or str(Path(value).resolve()).casefold() in seen:
@@ -115,7 +130,7 @@ def setup_library(fresh_test=False):
         check = QCheckBox(str(value))
         check.setChecked(True)
         sources_layout.insertWidget(sources_layout.indexOf(extra), check)
-        sources.append(check)
+        sources.append((check, Path(value).resolve()))
     def add_folder():
         add_path(QFileDialog.getExistingDirectory(dialog, '처음 살펴볼 폴더 추가'))
     extra.clicked.connect(add_folder)
@@ -204,7 +219,7 @@ def setup_library(fresh_test=False):
         previous.setEnabled(index > 0)
         next_step.setText('첫 자료 수집 시작' if index == 3 else '다음')
         if index == 3:
-            chosen = [Path(item.text()).name for item in sources if item.isChecked()]
+            chosen = [item.text() for item, _path in sources if item.isChecked()]
             excluded = sum(item.isChecked() for item in exclusions)
             review_summary.setText(
                 f'Library: {folder.text()}\nPARA 작업 공간: {workspace.text()}\n'
@@ -227,14 +242,14 @@ def setup_library(fresh_test=False):
     cancel.clicked.connect(dialog.reject)
     update_step()
     while dialog.exec():
-        selected_location = Path(folder.text()).resolve()
-        selected_managed = Path(workspace.text()).resolve()
+        selected_location = Path(folder.property('storage_path'))
+        selected_managed = Path(workspace.property('storage_path'))
         try:
             location, managed = storage_paths(selected_location, selected_managed)
         except ValueError as exc:
             QMessageBox.warning(dialog,'위치 확인',str(exc))
             continue
-        chosen = sorted((Path(c.text()).resolve() for c in sources if c.isChecked()),
+        chosen = sorted((path for check, path in sources if check.isChecked()),
                         key=lambda path: len(path.parts))
         paths = []
         for path in chosen:

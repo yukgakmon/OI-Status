@@ -27,7 +27,8 @@ def safe_part(value):
 
 def suggested_mode(path):
     parts = {part.casefold() for part in Path(path).parts}
-    return 'copy' if any(part.startswith(('onedrive', 'google drive', 'dropbox', 'icloud drive'))
+    return 'copy' if any(part.startswith(('onedrive', 'google drive', 'my drive', '내 드라이브',
+                                          'dropbox', 'icloud drive'))
                          for part in parts) else 'move'
 
 

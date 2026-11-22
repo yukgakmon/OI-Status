@@ -5,6 +5,7 @@ from .journal_view import HistoryTree, JournalOverview
 from .navigation import ParaGraph, setup_library
 import json
 import subprocess
+import traceback
 import ctypes
 from ctypes import wintypes
 from PySide6.QtWidgets import QLabel, QTabWidget, QTextBrowser, QProgressDialog
@@ -32,14 +33,24 @@ class Task(QThread):
             lib=Library(self.home)
             self.result.emit(str(self.action(lib)))
         except Exception as exc:
+            try:
+                log_dir=Path(self.home)/'logs'
+                log_dir.mkdir(parents=True,exist_ok=True)
+                with (log_dir/'capture_errors.log').open('a',encoding='utf-8') as stream:
+                    stream.write(f'\n[{datetime.now(timezone.utc).isoformat()}] {type(exc).__name__}\n')
+                    stream.write(traceback.format_exc())
+            except OSError:
+                pass
             self.result.emit('실패: '+str(exc))
         finally:
             if lib:
                 lib.db.close()
 
 class Window(QMainWindow):
-    def __init__(self,home,login_capture=False):
+    def __init__(self,home,login_capture=False,capture_only=False):
         super().__init__()
+        self._closed=False
+        self.capture_only=capture_only
         self.lib=Library(home)
         self.worker=None
         self.setWindowTitle('OI Status')
@@ -52,7 +63,7 @@ class Window(QMainWindow):
         self.navigation.setMaximumHeight(self.navigation.tabBar().sizeHint().height()+6)
         layout.addWidget(self.navigation)
         self.first_use_resume=QPushButton('첫 자료 정리 계속하기')
-        self.first_use_resume.clicked.connect(self.show_first_use)
+        self.first_use_resume.clicked.connect(self.resume_first_use)
         self.first_use_resume.hide()
         layout.addWidget(self.first_use_resume)
         self.buttons=[]
@@ -76,6 +87,8 @@ class Window(QMainWindow):
         settings.addAction('활동 폴더 추천', self.recommend_source)
         settings.addAction('수집 제외 폴더 관리', self.manage_capture_exclusions)
         settings.addAction('첫 자료 정리 다시 보기', self.show_first_use)
+        settings.addAction('Project 작업 공간', self.show_project_management)
+        settings.addAction('새 작업 빠른 시작  Ctrl+Shift+P', self.show_quick_start)
         settings.addAction('PARA 작업 공간에 자료 배치', self.review_managed_workspace)
         settings.addAction('미완료 자료 배치 다시 시도', self.retry_managed_files)
         settings.addAction('배치한 파일 되돌리기', self.revert_managed_file)
@@ -208,7 +221,7 @@ class Window(QMainWindow):
         tools_row=QHBoxLayout()
         layout.insertLayout(1,tools_row)
         tools_row.addStretch()
-        for title,action in [('자료 배치 검토',self.review_managed_workspace),('작업 이력',self.show_history),('일지',self.show_journal)]:
+        for title,action in [('Project',self.show_project_management),('자료 배치 검토',self.review_managed_workspace),('작업 이력',self.show_history),('일지',self.show_journal)]:
             button=QPushButton(title)
             button.clicked.connect(action)
             tools_row.addWidget(button)
@@ -255,18 +268,35 @@ class Window(QMainWindow):
         self.refresh_spaces()
         self.statusBar().showMessage('시험 폴더부터 사용하세요. 수집은 폴더 동의 후 실행됩니다.')
         self.hotkey=False
+        self.project_hotkey=False
         if sys.platform=='win32':
             self.hotkey=bool(ctypes.windll.user32.RegisterHotKey(wintypes.HWND(int(self.winId())), 1734, 0x4000|2|4, ord('R')))
+            self.project_hotkey=bool(ctypes.windll.user32.RegisterHotKey(wintypes.HWND(int(self.winId())), 1735, 0x4000|2|4, ord('P')))
             self.statusBar().showMessage('지금 기록 단축키: Ctrl+Shift+R' if self.hotkey else '단축키 사용 중 · 지금 기록 버튼을 이용하세요')
         first=bool(self.lib.db.execute("SELECT 1 FROM pc_setting WHERE key='first_capture'").fetchone())
         review=self.lib.db.execute("SELECT value FROM pc_setting WHERE key='first_use_stage'").fetchone()
-        self.first_use_resume.setVisible(bool(review and review[0]=='review'))
-        QTimer.singleShot(0,self.startup if login_capture or first else self.resume_pending)
+        unfinished=bool(self.lib.db.execute("SELECT 1 FROM pc_initial_collection WHERE state='planned' LIMIT 1").fetchone())
+        if first or unfinished:
+            self.first_use_resume.setText('첫 자료 수집 계속하기')
+        self.first_use_resume.setVisible(first or unfinished or bool(review and review[0]=='review'))
+        QTimer.singleShot(0,self.startup if login_capture or first or unfinished else self.resume_pending)
         if review and review[0]=='review' and not (login_capture or first):
             QTimer.singleShot(100,self.show_first_use)
 
+    def resume_first_use(self):
+        if self._closed:
+            return
+        first=self.lib.db.execute("SELECT 1 FROM pc_setting WHERE key='first_capture'").fetchone()
+        unfinished=self.lib.db.execute("SELECT 1 FROM pc_initial_collection WHERE state='planned' LIMIT 1").fetchone()
+        if first or unfinished:
+            self.capture('startup')
+        else:
+            self.show_first_use()
+
     def show_first_use(self):
         """Keep the first collection's review and next action in one place."""
+        if self._closed:
+            return
         existing=getattr(self,'first_use_dialog',None)
         if existing and existing.isVisible():
             existing.raise_()
@@ -360,7 +390,7 @@ class Window(QMainWindow):
         placement.clicked.connect(lambda:(dialog.close(),self.review_managed_workspace()))
         actions.addWidget(placement)
         start=QPushButton('Project 이어가기 또는 새로 시작')
-        start.clicked.connect(lambda:(dialog.close(),self.start_managed_project()))
+        start.clicked.connect(lambda:(dialog.close(),self.show_project_management()))
         actions.addWidget(start)
         layout.addLayout(actions)
         later=QPushButton('나중에 계속하기')
@@ -368,7 +398,35 @@ class Window(QMainWindow):
         layout.addWidget(later)
         dialog.show()
 
+    def show_project_management(self, selected_project=None):
+        from .project_management_view import ProjectManagementDialog
+        current = getattr(self, 'project_dialog', None)
+        if current and current.isVisible():
+            current.raise_()
+            current.activateWindow()
+            return
+        dialog = ProjectManagementDialog(
+            self.lib, self, selected_project=selected_project,
+            open_record=self.open_journal_records,
+        )
+        self.project_dialog = dialog
+        def complete_project_step():
+            if dialog.project_id:
+                with self.lib.db:
+                    self.lib.db.execute("INSERT OR REPLACE INTO pc_setting VALUES ('first_use_stage','complete')")
+                self.first_use_resume.hide()
+            self.refresh_spaces()
+        dialog.finished.connect(complete_project_step)
+        dialog.show()
+
+    def show_quick_start(self):
+        self.show_project_management()
+        QTimer.singleShot(0, self.project_dialog.create_project)
+
     def first_use_ai(self):
+        if self.capture_only:
+            self.statusBar().showMessage('수집 전용 실행에서는 AI 정리를 시작하지 않습니다.')
+            return
         if not self.auto_consent() and QMessageBox.question(
                 self,'기록 정리 동의',
                 '캡처한 파일 내용과 이미지를 Codex에 전달해 기록과 PARA 연결을 제안할까요?'
@@ -447,6 +505,9 @@ class Window(QMainWindow):
             if msg.message==0x0312 and msg.wParam==1734:
                 if not (self.worker and self.worker.isRunning()):
                     self.run_task(lambda lib: self.snapshot_only(lib))
+                return True,0
+            if msg.message==0x0312 and msg.wParam==1735:
+                QTimer.singleShot(0, self.show_quick_start)
                 return True,0
         return super().nativeEvent(event_type,message)
 
@@ -652,26 +713,39 @@ class Window(QMainWindow):
         self.answer_row.setEnabled(True)
         self.statusBar().showMessage(message)
         self.refresh_spaces()
-        if task_tag=='capture' and not message.startswith('실패:'):
+        if task_tag=='capture':
             pending=self.lib.db.execute("SELECT 1 FROM pc_initial_collection WHERE state='planned' LIMIT 1").fetchone()
             first=self.lib.db.execute("SELECT 1 FROM pc_setting WHERE key='first_capture'").fetchone()
+            if pending or first:
+                self.first_use_resume.setText('첫 자료 수집 계속하기')
+                self.first_use_resume.show()
             roots=self.lib.db.execute("SELECT id FROM source_root WHERE enabled=1").fetchall()
             complete=all(self.lib.db.execute("SELECT 1 FROM pc_setting WHERE key=?",
                         ('baseline:'+row['id'],)).fetchone() for row in roots)
-            if first and not pending and complete:
+            if not message.startswith('실패:') and first and not pending and complete:
                 with self.lib.db:
                     self.lib.db.execute("DELETE FROM pc_setting WHERE key='first_capture'")
                     self.lib.db.execute("INSERT OR REPLACE INTO pc_setting VALUES ('first_use_stage','review')")
+                self.first_use_resume.setText('첫 자료 정리 계속하기')
                 self.first_use_resume.show()
                 QTimer.singleShot(200,self.show_first_use)
+            if message.startswith('실패:'):
+                QMessageBox.warning(self,'자료 수집 실패',
+                    message+'\n\n완료한 묶음은 유지됩니다. 문제를 해결한 뒤 첫 자료 수집 계속하기를 누르세요. '
+                    '자세한 오류는 Library의 logs/capture_errors.log에 저장했습니다.')
         elif task_tag in ('first_use_ai','first_use_placement'):
             QTimer.singleShot(200,self.show_first_use)
     def startup(self):
+        if self._closed:
+            return
         self.capture('startup')
     def auto_consent(self):
         row=self.lib.db.execute("SELECT value FROM pc_setting WHERE key='codex_auto_consent'").fetchone()
         return bool(row and row[0]=='yes')
     def toggle_auto(self):
+        if self.capture_only:
+            self.statusBar().showMessage('수집 전용 실행에서는 자동 AI 설정을 바꾸지 않습니다.')
+            return
         row=self.lib.db.execute("SELECT value FROM pc_setting WHERE key='codex_auto_consent'").fetchone()
         if row and row[0]=='yes':
             if QMessageBox.question(self,'자동 처리 끄기','앞으로 새 기록을 Codex로 자동 처리하지 않을까요?')!=QMessageBox.StandardButton.Yes:return
@@ -684,10 +758,12 @@ class Window(QMainWindow):
         self.statusBar().showMessage('Codex 자동 처리 켜짐' if enabled else 'Codex 자동 처리 꺼짐')
         if enabled:self.resume_pending()
     def resume_pending(self):
+        if self._closed or self.capture_only:
+            return
         if (self.lib.db.execute("SELECT 1 FROM pc_pending WHERE state IN ('pending','baseline') LIMIT 1").fetchone() or len(candidates(self.lib))>=1) and self.auto_consent():
             self.run_task(process_pending)
     def capture(self,trigger):
-        auto=self.auto_consent()
+        auto=self.auto_consent() and not self.capture_only
         def task(lib):
             result,errors=lib.capture(trigger,progress=self.worker.progress.emit)
             if errors:
@@ -733,6 +809,10 @@ class Window(QMainWindow):
                 f"첫 수집 대상 확인 중 · {state.get('scanned_folders',0)}개 폴더 / "
                 f"{state['total_files']}개 파일")
             return
+        if phase=='planning_problem':
+            self.statusBar().showMessage(
+                f"폴더를 읽지 못했습니다: {state['relative_dir']} · 다른 폴더는 계속 처리합니다")
+            return
         if phase=='planned':
             if getattr(self,'collection_progress',None):
                 self.collection_progress.close()
@@ -763,6 +843,9 @@ class Window(QMainWindow):
             self.collection_progress.close()
             self.collection_progress=None
     def draft(self):
+        if self.capture_only:
+            self.statusBar().showMessage('수집 전용 실행에서는 AI 정리를 시작하지 않습니다.')
+            return
         if self.auto_consent() or QMessageBox.question(self,'Codex 기록 처리','모든 대기·실패 기록의 내용과 이미지를 Codex에 전달할까요?')==QMessageBox.StandardButton.Yes:
             self.run_task(lambda lib:process_pending(lib,retry_failed=True))
     def confirm(self):
@@ -1137,6 +1220,8 @@ class Window(QMainWindow):
         spaces='<br>'.join(escape(x['name'])+' · '+('연결 제안' if x['state']=='proposed' else '연결됨')+
             (' — '+escape(x['reason']) if x['reason'] else '') for x in links if x['state']!='rejected')
         version_label+=' · '+('사용자 확정' if r['state']=='confirmed' else '초안')
+        if error and error['state']=='policy_skipped':
+            version_label+=' · AI 개별 분석 제외'
         self.preview.setHtml('<small>선택한 기록 · '+version_label+'</small><h3>'+escape(r['title'])+'</h3><p>'+
             escape(r['body']).replace('\n','<br>')+'</p><p>'+spaces+'</p><hr><small>원래 위치<br>'+
             escape(s['path'])+'<br>현재 파일<br>'+escape(s['current_path'])+
@@ -1531,6 +1616,12 @@ class Window(QMainWindow):
             QMessageBox.information(self,'자료찾기 진행 중','검색이 끝난 뒤 닫아주세요.');event.ignore();return
         if self.worker and self.worker.isRunning():
             QMessageBox.information(self,'처리 중','현재 작업이 끝난 뒤 닫아주세요.');event.ignore();return
+        self._closed=True
+        if sys.platform=='win32':
+            if self.hotkey:
+                ctypes.windll.user32.UnregisterHotKey(wintypes.HWND(int(self.winId())), 1734)
+            if self.project_hotkey:
+                ctypes.windll.user32.UnregisterHotKey(wintypes.HWND(int(self.winId())), 1735)
         self.lib.db.close();event.accept()
 
 def main():
@@ -1538,6 +1629,8 @@ def main():
     home=(sys.argv[sys.argv.index('--home')+1] if '--home' in sys.argv and
           sys.argv.index('--home')+1 < len(sys.argv) else setup_library(fresh_test='--fresh-test' in sys.argv))
     if not home:return
-    window=Window(home,login_capture='--login-capture' in sys.argv);window.show();sys.exit(app.exec())
+    window=Window(home,login_capture='--login-capture' in sys.argv,
+                  capture_only='--capture-only' in sys.argv)
+    window.show();sys.exit(app.exec())
 
 if __name__=='__main__':main()

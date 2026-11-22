@@ -47,58 +47,98 @@ def ensure_plan(library, root, progress=None):
     base = Path(root['location'])
     existing = db.execute('SELECT * FROM pc_initial_collection WHERE root_id=?',
                           (root['id'],)).fetchone()
-    if existing:
-        if existing['state'] == 'planned':
-            excluded = library.excluded_capture_dirs(root)
+    if not existing:
+        with db:
+            db.execute('INSERT INTO pc_initial_collection VALUES (?,?,?,?,?,NULL)',
+                       (root['id'], 'planned', 0, 0, now()))
+            db.execute('INSERT INTO pc_initial_folder VALUES (?,?,?,NULL,NULL)',
+                       (root['id'], '.', 'pending'))
+    if existing and existing['state'] == 'completed':
+        return existing
+
+    excluded = library.excluded_capture_dirs(root)
+    # Existing plans created before schema 8 have no folder rows. Their chunk
+    # checkpoints remain valid; new plans persist the tree one folder at a time.
+    folders = db.execute('SELECT 1 FROM pc_initial_folder WHERE root_id=? LIMIT 1',
+                         (root['id'],)).fetchone()
+    if folders:
+        rows = [row['relative_dir'] for row in db.execute(
+            "SELECT relative_dir FROM pc_initial_folder WHERE root_id=? AND state IN ('pending','failed') ORDER BY length(relative_dir),relative_dir",
+            (root['id'],)).fetchall()]
+        for relative in rows:
+            current = db.execute('SELECT state FROM pc_initial_folder WHERE root_id=? AND relative_dir=?',
+                                 (root['id'], relative)).fetchone()
+            if not current or current['state'] == 'planned':
+                continue
+            directory = base if relative == '.' else base / relative
+            if relative != '.' and skip_dir(directory, excluded):
+                with db:
+                    db.execute("UPDATE pc_initial_folder SET state='planned',error=NULL,scanned_at=? WHERE root_id=? AND relative_dir=?",
+                               (now(), root['id'], relative))
+                continue
+            try:
+                with os.scandir(directory) as entries:
+                    children = list(entries)
+                dirs = sorted(entry.name for entry in children if entry.is_dir(follow_symlinks=False)
+                              and not skip_dir(Path(entry.path), excluded))
+                files = [entry.name for entry in children if entry.is_file(follow_symlinks=False)]
+            except OSError as exc:
+                with db:
+                    db.execute("UPDATE pc_initial_folder SET state='failed',error=? WHERE root_id=? AND relative_dir=?",
+                               (str(exc), root['id'], relative))
+                _notify(progress, phase='planning_problem', root=str(base),
+                        relative_dir=relative, reason=str(exc))
+                continue
+            chunks = [(uid(), root['id'], relative, json.dumps(names, ensure_ascii=False),
+                       len(names), byte_count, 'pending', None)
+                      for names, byte_count in _chunks_in_folder(directory, files)]
             with db:
-                for chunk in db.execute('SELECT * FROM pc_initial_chunk WHERE root_id=? AND state=?',
-                                        (root['id'], 'pending')).fetchall():
-                    directory = base if chunk['relative_dir'] == '.' else base / chunk['relative_dir']
-                    if (any(part in SKIPPED_DIRS for part in Path(chunk['relative_dir']).parts) or
-                            any(directory.resolve().is_relative_to(path) for path in excluded)):
-                        db.execute('DELETE FROM pc_initial_chunk WHERE id=?', (chunk['id'],))
-                        continue
-                    names = [name for name in json.loads(chunk['file_names_json'])
-                             if not skip_file(directory / name)]
-                    if not names:
-                        db.execute('DELETE FROM pc_initial_chunk WHERE id=?', (chunk['id'],))
-                        continue
-                    bytes_count = 0
-                    for name in names:
-                        try:
-                            bytes_count += (directory / name).stat().st_size
-                        except OSError:
-                            pass
-                    db.execute('UPDATE pc_initial_chunk SET file_names_json=?,planned_files=?,planned_bytes=? WHERE id=?',
-                               (json.dumps(names, ensure_ascii=False), len(names), bytes_count, chunk['id']))
+                db.execute("DELETE FROM pc_initial_chunk WHERE root_id=? AND relative_dir=? AND state='pending'",
+                           (root['id'], relative))
+                for name in dirs:
+                    child = (Path(relative) / name).as_posix() if relative != '.' else name
+                    added = db.execute('INSERT OR IGNORE INTO pc_initial_folder VALUES (?,?,?,NULL,NULL)',
+                                       (root['id'], child, 'pending'))
+                    if added.rowcount:
+                        rows.append(child)
+                db.executemany('INSERT INTO pc_initial_chunk VALUES (?,?,?,?,?,?,?,?)', chunks)
+                db.execute("UPDATE pc_initial_folder SET state='planned',error=NULL,scanned_at=? WHERE root_id=? AND relative_dir=?",
+                           (now(), root['id'], relative))
                 totals = db.execute('SELECT COALESCE(SUM(planned_files),0),COALESCE(SUM(planned_bytes),0) '
                                     'FROM pc_initial_chunk WHERE root_id=?', (root['id'],)).fetchone()
                 db.execute('UPDATE pc_initial_collection SET planned_files=?,planned_bytes=? WHERE root_id=?',
                            (*totals, root['id']))
-            existing = db.execute('SELECT * FROM pc_initial_collection WHERE root_id=?',
-                                  (root['id'],)).fetchone()
-        return existing
-    _notify(progress, phase='planning', root=str(base), done_files=0, total_files=0)
-    chunks = []
-    seen_folders = 0
-    seen_files = 0
-    excluded = library.excluded_capture_dirs(root)
-    for directory, dirs, files in os.walk(base, followlinks=False):
-        dirs[:] = sorted(d for d in dirs if not skip_dir(Path(directory) / d, excluded))
-        relative = Path(directory).relative_to(base).as_posix()
-        for names, byte_count in _chunks_in_folder(directory, files):
-            chunks.append((uid(), root['id'], relative, json.dumps(names, ensure_ascii=False),
-                           len(names), byte_count, 'pending', None))
-            seen_files += len(names)
-        seen_folders += 1
-        _notify(progress, phase='planning', root=str(base), done_files=0,
-                total_files=seen_files, scanned_folders=seen_folders)
-    total_files = sum(chunk[4] for chunk in chunks)
-    total_bytes = sum(chunk[5] for chunk in chunks)
+            scanned = db.execute("SELECT COUNT(*) FROM pc_initial_folder WHERE root_id=? AND state='planned'",
+                                 (root['id'],)).fetchone()[0]
+            _notify(progress, phase='planning', root=str(base), done_files=0,
+                    total_files=totals[0], scanned_folders=scanned)
+
+    # A user may have excluded a folder or file since the plan was saved.
     with db:
-        db.execute('INSERT INTO pc_initial_collection VALUES (?,?,?,?,?,NULL)',
-                   (root['id'], 'planned', total_files, total_bytes, now()))
-        db.executemany('INSERT INTO pc_initial_chunk VALUES (?,?,?,?,?,?,?,?)', chunks)
+        for chunk in db.execute('SELECT * FROM pc_initial_chunk WHERE root_id=? AND state=?',
+                                (root['id'], 'pending')).fetchall():
+            directory = base if chunk['relative_dir'] == '.' else base / chunk['relative_dir']
+            if (any(part in SKIPPED_DIRS for part in Path(chunk['relative_dir']).parts) or
+                    any(directory.resolve().is_relative_to(path) for path in excluded)):
+                db.execute('DELETE FROM pc_initial_chunk WHERE id=?', (chunk['id'],))
+                continue
+            names = [name for name in json.loads(chunk['file_names_json'])
+                     if not skip_file(directory / name)]
+            if not names:
+                db.execute('DELETE FROM pc_initial_chunk WHERE id=?', (chunk['id'],))
+                continue
+            bytes_count = 0
+            for name in names:
+                try:
+                    bytes_count += (directory / name).stat().st_size
+                except OSError:
+                    pass
+            db.execute('UPDATE pc_initial_chunk SET file_names_json=?,planned_files=?,planned_bytes=? WHERE id=?',
+                       (json.dumps(names, ensure_ascii=False), len(names), bytes_count, chunk['id']))
+        totals = db.execute('SELECT COALESCE(SUM(planned_files),0),COALESCE(SUM(planned_bytes),0) '
+                            'FROM pc_initial_chunk WHERE root_id=?', (root['id'],)).fetchone()
+        db.execute('UPDATE pc_initial_collection SET planned_files=?,planned_bytes=? WHERE root_id=?',
+                   (*totals, root['id']))
     return db.execute('SELECT * FROM pc_initial_collection WHERE root_id=?',
                       (root['id'],)).fetchone()
 
@@ -160,7 +200,13 @@ def collect_root(library, root, workspace, recovery, trigger, progress=None):
                 total_chunks=len(chunks))
     pending = db.execute("SELECT 1 FROM pc_initial_chunk WHERE root_id=? AND state='pending' LIMIT 1",
                          (root['id'],)).fetchone()
-    if not pending:
+    failed_folders = db.execute("SELECT relative_dir,error FROM pc_initial_folder WHERE root_id=? AND state='failed'",
+                                (root['id'],)).fetchall()
+    for folder in failed_folders:
+        errors.append(f"{base / folder['relative_dir']}: 폴더 탐색 실패: {folder['error']}")
+    pending_folders = db.execute("SELECT 1 FROM pc_initial_folder WHERE root_id=? AND state='pending' LIMIT 1",
+                                 (root['id'],)).fetchone()
+    if not pending and not failed_folders and not pending_folders:
         with db:
             db.execute("UPDATE pc_initial_collection SET state='completed',completed_at=? WHERE root_id=?",
                        (now(), root['id']))

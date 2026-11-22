@@ -64,7 +64,7 @@ class ParaGraph(QWidget):
         self.topic_button=QPushButton('＋ 소주제')
         self.topic_button.clicked.connect(self.add_topic)
         bar.addWidget(self.topic_button)
-        self.rename_button=QPushButton('프로젝트 이름 변경')
+        self.rename_button=QPushButton('공간 이름 변경')
         self.rename_button.clicked.connect(self.rename_project)
         bar.addWidget(self.rename_button)
         reset=QPushButton('전체 보기')
@@ -186,8 +186,13 @@ class ParaGraph(QWidget):
                 for k,(x,y) in list(positions.items()):
                     positions[k]=(x+motion[k][0]+.025*(anchors[k][0]-x),
                                   y+motion[k][1]+.025*(anchors[k][1]-y))
+        old_scene=self.scene
+        self.scene=QGraphicsScene(self)
+        self.view.setScene(self.scene)
+        self.scene.selectionChanged.connect(self.selection_changed)
+        old_scene.deleteLater()
         self.scene.blockSignals(True)
-        self.scene.clear();self.nodes={};self.lines={}
+        self.nodes={};self.lines={}
         self.label_state=None
         self.pending_label=None
         if missing:
@@ -244,7 +249,8 @@ class ParaGraph(QWidget):
         if self.pending_label:self.pending_label.show()
         self.selected_key=k
         project=k[0]=='space' and ('kind','Project') in self.neighbors[k]
-        self.topic_button.setEnabled(project);self.rename_button.setEnabled(project)
+        area=k[0]=='space' and ('kind','Area') in self.neighbors[k]
+        self.topic_button.setEnabled(project);self.rename_button.setEnabled(project or area)
         near=self.neighbors[k]
         for key,item in self.nodes.items():
             item.show();item.setOpacity(1 if key==k or key in near else .28)
@@ -318,7 +324,7 @@ class ParaGraph(QWidget):
         if key[0]=='record':
             self.record_menu(key[1],position)
             return
-        if key[0]=='space' and ('kind','Project') not in self.neighbors[key]:return
+        if key[0]=='space' and not any(('kind', kind) in self.neighbors[key] for kind in ('Project','Area')):return
         if key[0]=='topic' and ('kind','Project') not in self.neighbors[('space',key[1])]:return
         menu=QMenu(self)
         rename=menu.addAction('이름 변경')
@@ -390,11 +396,15 @@ class ParaGraph(QWidget):
     def rename_project(self):
         key=self.selected_key
         if not key or key[0]!='space':return
-        name,ok=QInputDialog.getText(self,'프로젝트 이름 변경','새 이름',text=self.names[key])
-        if not ok or not name.strip() or name.strip()==self.names[key] or self.name_exists(name):return
-        folder=self.lib.project_folder(key[1])
+        kind='Project' if ('kind','Project') in self.neighbors[key] else 'Area'
+        name,ok=QInputDialog.getText(self,'공간 이름 변경','새 이름',text=self.names[key])
+        if not ok or not name.strip() or name.strip()==self.names[key]:return
+        if self.lib.db.execute("SELECT 1 FROM para_space WHERE kind=? AND name=? AND id<>?",
+                               (kind,name.strip(),key[1])).fetchone():
+            QMessageBox.information(self,'이름 확인','이미 사용 중인 공간 이름이에요.');return
+        folder=self.lib.project_folder(key[1]) if kind=='Project' else None
         with self.lib.db:
-            if folder.exists():
+            if folder is not None and folder.exists():
                 self.lib.db.execute("INSERT OR IGNORE INTO pc_setting VALUES (?,?)",('folder-name:'+key[1],folder.name))
             self.lib.db.execute('UPDATE para_space SET name=? WHERE id=?',(name.strip(),key[1]))
         self.reload()

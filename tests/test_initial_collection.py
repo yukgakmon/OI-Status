@@ -39,6 +39,199 @@ class InitialCollectionTests(unittest.TestCase):
         lib.add_source(source, consent=True)
         return lib
 
+    def test_imported_gitignore_does_not_hide_selected_files(self):
+        with tempfile.TemporaryDirectory(prefix='oi_gitignore_capture_') as tmp:
+            root = Path(tmp)
+            source = root / 'source'
+            source.mkdir()
+            (source / '.gitignore').write_text('settings.json\n', encoding='utf-8')
+            (source / 'settings.json').write_text('{"example": true}', encoding='utf-8')
+            (source / 'note.md').write_text('work', encoding='utf-8')
+            lib = Library(root / 'library')
+            try:
+                lib.add_source(source, consent=True)
+                self.assertEqual(lib.capture('startup'), ('3개 파일 반영', []))
+                self.assertEqual(lib.capture('startup'), ('0개 파일 반영', []))
+                self.assertEqual(lib.db.execute('SELECT COUNT(*) FROM record').fetchone()[0], 3)
+            finally:
+                lib.db.close()
+
+    def test_imported_gitattributes_preserves_crlf_bytes(self):
+        with tempfile.TemporaryDirectory(prefix='oi_attributes_capture_') as tmp:
+            root = Path(tmp)
+            source = root / 'source'
+            source.mkdir()
+            (source / '.gitattributes').write_text('*.txt text=auto\n', encoding='utf-8')
+            original = b'first line\r\nsecond line\r\n'
+            note = source / 'note.txt'
+            note.write_bytes(original)
+            lib = Library(root / 'library')
+            try:
+                lib.add_source(source, consent=True)
+                self.assertEqual(lib.capture('startup'), ('2개 파일 반영', []))
+                row = lib.db.execute(
+                    'SELECT repo_path FROM pc_snapshot WHERE path=?', (str(note),)).fetchone()
+                self.assertEqual(subprocess.run(
+                    ['git', '-c', f'safe.directory={lib.repo.as_posix()}',
+                     'show', 'HEAD:' + row['repo_path']], cwd=lib.repo,
+                    capture_output=True, check=True).stdout, original)
+                self.assertEqual(lib.capture('startup'), ('0개 파일 반영', []))
+                if os.name == 'nt':
+                    self.assertEqual(lib.git('config', '--local', '--get', 'core.longpaths'), 'true')
+            finally:
+                lib.db.close()
+
+    def test_restart_repairs_commit_normalized_by_imported_attributes(self):
+        with tempfile.TemporaryDirectory(prefix='oi_attributes_retry_') as tmp:
+            root = Path(tmp)
+            source = root / 'source'
+            source.mkdir()
+            (source / '.gitattributes').write_text('*.txt text=auto\n', encoding='utf-8')
+            original = b'first line\r\nsecond line\r\n'
+            note = source / 'note.txt'
+            note.write_bytes(original)
+            lib = Library(root / 'library')
+            lib.add_source(source, consent=True)
+            attributes = lib.repo / '.git' / 'info' / 'attributes'
+            attributes.unlink()
+            try:
+                with self.assertRaisesRegex(OSError, 'Git 버전과 수집 임시 사본이 다릅니다'):
+                    lib.capture('startup')
+                self.assertEqual(lib.db.execute(
+                    "SELECT COUNT(*) FROM pc_capture_batch WHERE state<>'completed'").fetchone()[0], 1)
+            finally:
+                lib.db.close()
+
+            lib = Library(root / 'library')
+            try:
+                self.assertTrue(attributes.exists())
+                self.assertEqual(lib.capture('startup'), ('2개 파일 반영', []))
+                self.assertEqual(lib.db.execute(
+                    "SELECT COUNT(*) FROM pc_capture_batch WHERE state<>'completed'").fetchone()[0], 0)
+                row = lib.db.execute(
+                    'SELECT repo_path FROM pc_snapshot WHERE path=?', (str(note),)).fetchone()
+                self.assertEqual(subprocess.run(
+                    ['git', '-c', f'safe.directory={lib.repo.as_posix()}',
+                     'show', 'HEAD:' + row['repo_path']], cwd=lib.repo,
+                    capture_output=True, check=True).stdout, original)
+            finally:
+                lib.db.close()
+
+    def test_git_failure_keeps_staged_chunk_for_restart(self):
+        with tempfile.TemporaryDirectory(prefix='oi_git_retry_') as tmp:
+            root = Path(tmp)
+            lib = self.make_library(root)
+            original_git = lib.git
+            failed = False
+
+            def fail_first_add(*args):
+                nonlocal failed
+                if args and args[0] == 'add' and not failed:
+                    failed = True
+                    raise OSError('simulated Git add failure')
+                return original_git(*args)
+
+            try:
+                with patch.object(lib, 'git', side_effect=fail_first_add):
+                    with self.assertRaisesRegex(OSError, 'simulated Git add failure'):
+                        lib.capture('startup')
+                self.assertEqual(lib.db.execute(
+                    "SELECT COUNT(*) FROM pc_initial_chunk WHERE state='completed'").fetchone()[0], 0)
+            finally:
+                lib.db.close()
+
+            lib = Library(root / 'library')
+            try:
+                self.assertEqual(lib.capture('startup'), ('6개 파일 반영', []))
+                self.assertEqual(lib.db.execute('SELECT COUNT(*) FROM record').fetchone()[0], 6)
+                self.assertEqual(lib.capture('startup'), ('0개 파일 반영', []))
+            finally:
+                lib.db.close()
+
+    def test_restart_repairs_legacy_commit_missing_ignored_file(self):
+        with tempfile.TemporaryDirectory(prefix='oi_gitignore_repair_') as tmp:
+            root = Path(tmp)
+            source = root / 'source'
+            source.mkdir()
+            (source / '.gitignore').write_text('settings.json\n', encoding='utf-8')
+            (source / 'settings.json').write_text('{"example": true}', encoding='utf-8')
+            (source / 'note.md').write_text('work', encoding='utf-8')
+            lib = Library(root / 'library')
+            lib.add_source(source, consent=True)
+            original_git = lib.git
+
+            def legacy_add(*args):
+                if args == ('add', '--all', '--force'):
+                    return original_git('add', '--all')
+                return original_git(*args)
+
+            try:
+                with patch.object(lib, 'git', side_effect=legacy_add):
+                    with self.assertRaisesRegex(OSError, 'Git 버전에서 수집 파일을 찾을 수 없습니다'):
+                        lib.capture('startup')
+                self.assertEqual(lib.db.execute(
+                    "SELECT COUNT(*) FROM pc_initial_chunk WHERE state='completed'").fetchone()[0], 0)
+            finally:
+                lib.db.close()
+
+            lib = Library(root / 'library')
+            try:
+                self.assertEqual(lib.capture('startup'), ('3개 파일 반영', []))
+                self.assertEqual(lib.db.execute('SELECT COUNT(*) FROM record').fetchone()[0], 3)
+                self.assertEqual(lib.capture('startup'), ('0개 파일 반영', []))
+            finally:
+                lib.db.close()
+
+    def test_planning_restarts_from_saved_folder_tree(self):
+        with tempfile.TemporaryDirectory(prefix='oi_folder_plan_restart_') as tmp:
+            root = Path(tmp)
+            lib = self.make_library(root)
+
+            def interrupt_after_root(state):
+                if state['phase'] == 'planning' and state['scanned_folders'] == 1:
+                    raise RuntimeError('simulated planning interruption')
+
+            try:
+                with self.assertRaisesRegex(RuntimeError, 'planning interruption'):
+                    lib.capture('startup', interrupt_after_root)
+                self.assertEqual(lib.db.execute(
+                    "SELECT COUNT(*) FROM pc_initial_folder WHERE state='planned'").fetchone()[0], 1)
+                self.assertEqual(lib.db.execute(
+                    "SELECT COUNT(*) FROM pc_initial_folder WHERE state='pending'").fetchone()[0], 2)
+            finally:
+                lib.db.close()
+            lib = Library(root / 'library')
+            try:
+                self.assertEqual(lib.capture('startup'), ('6개 파일 반영', []))
+                self.assertEqual(lib.db.execute('SELECT COUNT(*) FROM record').fetchone()[0], 6)
+                self.assertEqual(lib.db.execute(
+                    "SELECT COUNT(*) FROM pc_initial_folder WHERE state='planned'").fetchone()[0], 3)
+            finally:
+                lib.db.close()
+
+    def test_unreadable_folder_does_not_block_other_folders(self):
+        from oi_status_pc import initial_collection
+        with tempfile.TemporaryDirectory(prefix='oi_folder_scan_retry_') as tmp:
+            root = Path(tmp)
+            lib = self.make_library(root)
+            original_scandir = initial_collection.os.scandir
+
+            def fail_study(path):
+                if Path(path).name == 'study':
+                    raise PermissionError('simulated locked folder')
+                return original_scandir(path)
+
+            try:
+                with patch.object(initial_collection.os, 'scandir', side_effect=fail_study):
+                    result, errors = lib.capture('startup')
+                self.assertEqual(result, '4개 파일 반영')
+                self.assertTrue(any('simulated locked folder' in error for error in errors))
+                self.assertEqual(lib.db.execute('SELECT state FROM pc_initial_collection').fetchone()[0], 'planned')
+                self.assertEqual(lib.capture('startup'), ('2개 파일 반영', []))
+                self.assertEqual(lib.db.execute('SELECT COUNT(*) FROM record').fetchone()[0], 6)
+            finally:
+                lib.db.close()
+
     def test_documents_source_skips_its_library_but_tracks_workspace(self):
         with tempfile.TemporaryDirectory(prefix='oi_nested_library_') as tmp:
             documents = Path(tmp) / 'Documents'

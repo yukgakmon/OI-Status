@@ -1,5 +1,6 @@
 """Suggest finite projects from grounded Library drafts."""
 import hashlib
+from itertools import islice
 import json
 import os
 import shutil
@@ -8,12 +9,14 @@ import tempfile
 from pathlib import Path
 
 from .core import uid
+from .ai_input_policy import CapturedInputPolicy
 
 
 def candidates(lib):
-    return [dict(row) for row in lib.db.execute("""
-        SELECT r.id,r.title,r.body FROM record r
+    rows = lib.db.execute("""
+        SELECT r.id,r.title,r.body,origin.value AS source FROM record r
         JOIN pc_pending p ON p.record_id=r.id AND p.state='ready'
+        JOIN pc_setting origin ON origin.key='source:' || r.id
         WHERE NOT EXISTS (SELECT 1 FROM para_link l JOIN para_space s
           ON s.id=l.para_space_id WHERE l.record_id=r.id AND s.kind='Project'
           AND l.state IN ('confirmed','proposed'))
@@ -21,8 +24,21 @@ def candidates(lib):
           ON e.id=v.activity_event_id JOIN file_location f ON f.file_item_id=e.file_item_id
           JOIN source_membership m ON m.file_location_id=f.id JOIN source_root s
           ON s.id=m.source_root_id WHERE v.record_id=r.id AND s.enabled=1)
-        ORDER BY r.created_at DESC LIMIT 40
-    """)]
+        ORDER BY r.created_at DESC
+    """)
+    first = rows.fetchone()
+    if first is None:
+        return []
+    policy = CapturedInputPolicy(lib.db)
+
+    def eligible():
+        row = first
+        while row is not None:
+            if policy.decision(row['id'], json.loads(row['source']))['ai_input_action'] == 'content_on_demand':
+                yield {key: row[key] for key in ('id', 'title', 'body')}
+            row = rows.fetchone()
+
+    return list(islice(eligible(), 40))
 
 
 def suggest(lib):
