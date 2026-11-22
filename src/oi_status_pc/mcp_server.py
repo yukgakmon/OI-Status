@@ -116,13 +116,24 @@ class CapturedLibrary:
 READ_COSTS = {'get_file_change': 1, 'get_pdf_info': 1, 'get_pdf_page': 3, 'get_image': 3}
 
 
+class EvidenceDenied(PermissionError):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
 def build_server(home, allowed_ids=None, content_ids=None, evidence_budget=None,
                  read_credits=None, trace_path=None):
-    def trace(status, tool=None):
+    def trace(status, tool=None, *, reason=None, record_id=None, page=None):
         if trace_path is not None:
+            item = {'status': status, 'tool': tool}
+            if reason:
+                item.update(reason=reason, record_id=record_id)
+                if page is not None:
+                    item['page'] = page
             try:
                 with Path(trace_path).open('a', encoding='utf-8') as stream:
-                    stream.write(json.dumps({'status': status, 'tool': tool}) + '\n')
+                    stream.write(json.dumps(item) + '\n')
             except OSError:
                 pass
 
@@ -152,20 +163,20 @@ def build_server(home, allowed_ids=None, content_ids=None, evidence_budget=None,
         nonlocal requests, remaining
         if ((content_ids is not None and record_id not in content_ids) or
                 input_action(record_id) != 'content_on_demand'):
-            raise PermissionError('이 기록의 본문은 AI 입력 정책에 따라 조회할 수 없습니다.')
+            raise EvidenceDenied('input_policy', '이 기록의 본문은 AI 입력 정책에 따라 조회할 수 없습니다.')
         if evidence_budget is not None:
             if (requests >= 2 * evidence_budget or
                     (record_id not in inspected and len(inspected) >= evidence_budget)):
-                raise PermissionError('이 묶음의 추가 근거 조회 한도를 사용했습니다.')
+                raise EvidenceDenied('budget_exhausted', '이 묶음의 추가 근거 조회 한도를 사용했습니다.')
             inspected.add(record_id)
             requests += 1
         if remaining is not None:
             key = record_id, tool, page
             if key in visited:
-                raise PermissionError('이미 조회한 근거입니다. 이전 도구 응답을 사용하세요.')
+                raise EvidenceDenied('duplicate_read', '이미 조회한 근거입니다. 이전 도구 응답을 사용하세요.')
             cost = READ_COSTS[tool]
             if cost > remaining:
-                raise PermissionError(f'이 요청의 근거 예산이 부족합니다 (남은 점수 {remaining}).')
+                raise EvidenceDenied('budget_exhausted', f'이 요청의 근거 예산이 부족합니다 (남은 점수 {remaining}).')
             visited.add(key)
             remaining -= cost
 
@@ -182,14 +193,27 @@ def build_server(home, allowed_ids=None, content_ids=None, evidence_budget=None,
     @contextmanager
     def evidence(record_id, tool, page=None):
         trace('received', tool)
+        trace_fields = {'record_id': record_id if allowed_ids is not None and record_id in allowed_ids
+                        else None, 'page': page}
         try:
             require_content(record_id, tool, page)
             yield
-        except PermissionError:
-            trace('server_denied', tool)
+        except PermissionError as exc:
+            trace('server_denied', tool, reason=getattr(exc, 'code', 'source_access_denied'),
+                  **trace_fields)
             raise
-        except Exception:
-            trace('server_error', tool)
+        except Exception as exc:
+            if isinstance(exc, subprocess.TimeoutExpired):
+                reason = 'git_timeout'
+            elif isinstance(exc, subprocess.CalledProcessError):
+                reason = 'git_read_failed'
+            elif isinstance(exc, ValueError):
+                reason = 'invalid_or_unsupported_input'
+            elif isinstance(exc, OSError):
+                reason = 'source_io_failed'
+            else:
+                reason = 'tool_error'
+            trace('server_error', tool, reason=reason, **trace_fields)
             raise
         else:
             trace('server_success', tool)

@@ -231,8 +231,20 @@ def hold_unread_evidence(result, data, unread):
     result['groups'] = remaining
 
 
-def evidence_diagnostics(events, trace_path, stderr=b''):
+def evidence_diagnostics(events, trace_path, stderr=b'', *, failures=None, known_ids=()):
     stages = Counter()
+    evidence_tools = {'get_file_change', 'get_pdf_info', 'get_pdf_page', 'get_image'}
+    server_failures = set()
+
+    def add_failure(stage, tool, record_id, reason, page=None):
+        if failures is not None and tool in evidence_tools:
+            item = dict(stage=stage, tool=tool,
+                        record_id=record_id if isinstance(record_id, str) and record_id in known_ids
+                        else None, reason=reason)
+            if type(page) is int:
+                item['page'] = page
+            failures.append(item)
+
     if trace_path.is_file():
         for line in trace_path.read_text(encoding='utf-8').splitlines():
             try:
@@ -240,6 +252,10 @@ def evidence_diagnostics(events, trace_path, stderr=b''):
             except ValueError:
                 continue
             stages[event['status']] += 1
+            if event['status'] in ('server_denied', 'server_error'):
+                server_failures.add((event.get('tool'), event.get('record_id')))
+                add_failure(event['status'], event.get('tool'), event.get('record_id'),
+                            event.get('reason', 'tool_error'), event.get('page'))
     if events.is_file():
         for line in events.read_text(encoding='utf-8').splitlines():
             try:
@@ -253,12 +269,26 @@ def evidence_diagnostics(events, trace_path, stderr=b''):
                 stages['host_attempt'] += 1
             if event.get('type') != 'item.completed':
                 continue
-            detail = json.dumps([item.get('error'), item.get('result') if item.get('status') !=
-                                'completed' or (item.get('result') or {}).get('isError') else None]).lower()
-            if any(token in detail for token in ('approval', 'approve', 'user denied')):
+            result = item.get('result')
+            failed = (item.get('status') != 'completed' or item.get('error') or
+                      (isinstance(result, dict) and result.get('isError')))
+            detail = json.dumps([item.get('error'), result if failed else None]).lower()
+            approval = any(token in detail for token in ('approval', 'approve', 'user denied'))
+            if approval:
                 stages['host_approval_signal'] += 1
-            if item.get('status') != 'completed' or item.get('error') or (item.get('result') or {}).get('isError'):
+            if failed:
                 stages['host_tool_error'] += 1
+                # Server failures already have their own trace. A host approval signal
+                # can explain a tool call that never reached that server.
+                args = item.get('arguments') or {}
+                if isinstance(args, dict):
+                    tool = item.get('tool')
+                    rid = args.get('record_id')
+                    rid = rid if isinstance(rid, str) and rid in known_ids else None
+                    if approval or (tool, rid) not in server_failures:
+                        add_failure('host_tool_error', tool, rid,
+                                    'approval_signal' if approval else 'host_error_unknown',
+                                    args.get('page'))
             else:
                 stages['host_tool_success'] += 1
     host_error = stderr.decode('utf-8', errors='replace').lower()
@@ -336,6 +366,9 @@ def request(lib, batch, data, *, fixed=False, report_path=None, required_ids=())
                    evidence_mode='fixed' if fixed else 'weighted',
                    evidence_budget=FIXED_EVIDENCE_LIMIT if fixed else READ_CREDITS,
                    required_reads=len(required), required_unread=None)
+    failures = []
+    known_ids = {entry.id for entry in batch.entries}
+    metrics['evidence_failures'] = failures
 
     def fail(code, message, *, diagnostics=None, exit_code=None):
         metrics.update(outcome=code, evidence_diagnostics=diagnostics or {},
@@ -369,17 +402,22 @@ def request(lib, batch, data, *, fixed=False, report_path=None, required_ids=())
                '-c', 'mcp_servers.oi_replay=' + config, '--json',
                '--output-schema', str(base / 'schema.json'), '-o', str(base / 'answer.json'), '-']
         events = base / 'events'
+
+        def diagnose(stderr=b''):
+            return evidence_diagnostics(events, trace_path, stderr, failures=failures,
+                                        known_ids=known_ids)
+
         try:
             with events.open('wb') as out:
                 proc = subprocess.run(cmd, input=prompt, cwd=temp, stdout=out, stderr=subprocess.PIPE,
                                       timeout=900, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         except subprocess.TimeoutExpired as exc:
             fail('cli_timeout', '첫 정리 Codex 실행 시간이 초과됐습니다.',
-                 diagnostics=evidence_diagnostics(events, trace_path, exc.stderr or b''))
+                 diagnostics=diagnose(exc.stderr or b''))
         except OSError:
             fail('cli_launch_failed', '첫 정리 Codex 실행 도구를 시작하지 못했습니다.',
-                 diagnostics=evidence_diagnostics(events, trace_path))
-        diagnostics = evidence_diagnostics(events, trace_path, proc.stderr)
+                 diagnostics=diagnose())
+        diagnostics = diagnose(proc.stderr)
         if proc.returncode:
             fail('cli_failed', f'첫 정리 Codex 실행 실패 (종료 {proc.returncode}, MCP 단계 {diagnostics})',
                  diagnostics=diagnostics, exit_code=proc.returncode)

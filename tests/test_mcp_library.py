@@ -115,7 +115,9 @@ class McpLibraryTest(unittest.IsolatedAsyncioTestCase):
         self.library.capture()
         notes = [row[0] for row in self.library.db.execute(
             "SELECT record_id FROM pc_pending WHERE state='pending' ORDER BY rowid")]
-        args = ['-m', 'oi_status_pc.mcp_server', '--library', str(self.home), '--read-credits', '7']
+        trace = self.root / 'trace.jsonl'
+        args = ['-m', 'oi_status_pc.mcp_server', '--library', str(self.home), '--read-credits', '7',
+                '--trace-file', str(trace)]
         for rid in [*notes, self.rid]:
             args.extend(['--record-id', rid, '--content-record-id', rid])
         params = StdioServerParameters(command=sys.executable, args=args,
@@ -129,6 +131,17 @@ class McpLibraryTest(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(duplicate.isError)
                 self.assertFalse((await session.call_tool('get_pdf_page', {'record_id': self.rid})).isError)
                 self.assertTrue((await session.call_tool('get_file_change', {'record_id': notes[4]})).isError)
+        from oi_status_pc.first_sort import evidence_diagnostics
+
+        failures = []
+        counters = evidence_diagnostics(self.root / 'no-host-events.jsonl', trace,
+                                        failures=failures, known_ids=set(notes))
+        self.assertEqual(counters['server_denied'], 2)
+        self.assertEqual(failures, [
+            dict(stage='server_denied', tool='get_file_change', record_id=notes[0], reason='duplicate_read'),
+            dict(stage='server_denied', tool='get_file_change', record_id=notes[4], reason='budget_exhausted'),
+        ])
+        self.assertNotIn('note0.md', trace.read_text(encoding='utf-8'))
 
     async def test_captured_build_keeps_placement_and_enforces_mcp_input_policy(self):
         build = self.source / 'App' / 'build'
