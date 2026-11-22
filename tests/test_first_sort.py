@@ -1,4 +1,5 @@
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -148,3 +149,35 @@ class FirstSortTest(unittest.TestCase):
                          next(entry.id for entry in batch.entries if entry.file == 'clear.md'))
         self.assertEqual(self.lib.db.execute('SELECT state FROM pc_pending WHERE record_id=?',
                                              (unread,)).fetchone()[0], 'initial_review')
+
+    def test_failed_cli_persists_sanitized_diagnostics(self):
+        self.write('work/clear.md')
+        self.lib.capture()
+        batches, _ = first_sort.plan(self.lib, first_sort.waiting(self.lib.db).fetchall())
+        batch = batches[0]
+        data = first_sort.payload(self.lib, batch)
+        log = self.lib.home / 'logs' / 'ai-input-usage.jsonl'
+
+        def failing_cli(command, **kwargs):
+            stderr = b'MCP handshake failed at private path'
+            return subprocess.CompletedProcess(command, 7, stderr=stderr)
+
+        with patch.object(first_sort.shutil, 'which', return_value='codex.exe'), patch.object(
+                first_sort.subprocess, 'run', side_effect=failing_cli):
+            with self.assertRaises(RuntimeError):
+                first_sort.request(self.lib, batch, data)
+        raw = log.read_text(encoding='utf-8')
+        metrics = json.loads(raw)
+        self.assertEqual(metrics['outcome'], 'cli_failed')
+        self.assertEqual(metrics['exit_code'], 7)
+        self.assertEqual(metrics['evidence_diagnostics'], {'host_startup_signal': 1})
+        self.assertNotIn('private path', raw)
+        self.assertNotIn('clear.md', raw)
+
+        report = self.root / 'timeout.json'
+        with patch.object(first_sort.shutil, 'which', return_value='codex.exe'), patch.object(
+                first_sort.subprocess, 'run', side_effect=subprocess.TimeoutExpired('codex', 900)):
+            with self.assertRaises(RuntimeError):
+                first_sort.request(self.lib, batch, data, report_path=report)
+        self.assertEqual(json.loads(report.read_text(encoding='utf-8'))['metrics']['outcome'],
+                         'cli_timeout')

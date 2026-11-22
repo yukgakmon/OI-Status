@@ -235,7 +235,10 @@ def evidence_diagnostics(events, trace_path, stderr=b''):
     stages = Counter()
     if trace_path.is_file():
         for line in trace_path.read_text(encoding='utf-8').splitlines():
-            event = json.loads(line)
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
             stages[event['status']] += 1
     if events.is_file():
         for line in events.read_text(encoding='utf-8').splitlines():
@@ -297,6 +300,20 @@ def payload(lib, batch):
             'existing_spaces': relevant[:12]}
 
 
+def save_run(lib, report_path, metrics, result=None):
+    if report_path is not None:
+        with report_path.open('x', encoding='utf-8') as stream:
+            json.dump({'metrics': metrics, 'result': result}, stream, ensure_ascii=False, indent=2)
+        return
+    try:
+        logs = lib.home / 'logs'
+        logs.mkdir(exist_ok=True)
+        with (logs / 'ai-input-usage.jsonl').open('a', encoding='utf-8') as stream:
+            stream.write(json.dumps(metrics) + '\n')
+    except OSError:
+        logging.getLogger(__name__).warning('첫 정리 사용량 로그를 저장하지 못했습니다.')
+
+
 def request(lib, batch, data, *, fixed=False, report_path=None, required_ids=()):
     from .codex_drafts import audit_calls, save
 
@@ -304,8 +321,6 @@ def request(lib, batch, data, *, fixed=False, report_path=None, required_ids=())
     if not exe:
         exe = next(Path(os.environ.get('APPDATA', '.')).glob(
             'npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/*/bin/codex.exe'), None)
-    if not exe:
-        raise RuntimeError('Codex CLI 설치와 로그인이 필요합니다.')
     model = os.environ.get('OI_CODEX_MODEL', 'gpt-5.6-sol')
     instructions = INSTRUCTIONS if fixed else ADAPTIVE_INSTRUCTIONS.format(credits=READ_CREDITS)
     required = set(required_ids)
@@ -315,6 +330,23 @@ def request(lib, batch, data, *, fixed=False, report_path=None, required_ids=())
         instructions += '\nrequired_evidence_ids의 본문을 최종 제안 전에 반드시 MCP로 확인한다. 조회하지 못하면 그 파일을 배정하지 않는다.\n'
     payload_data = {**data, 'required_evidence_ids': sorted(required)} if required else data
     prompt = (instructions + json.dumps(payload_data, ensure_ascii=False, separators=(',', ':'))).encode('utf-8')
+    started = time.perf_counter()
+    metrics = dict(at=now(), stage='first_para', model=model, prompt_bytes=len(prompt),
+                   files=len(batch.entries), folders=len(data['folders']),
+                   evidence_mode='fixed' if fixed else 'weighted',
+                   evidence_budget=FIXED_EVIDENCE_LIMIT if fixed else READ_CREDITS,
+                   required_reads=len(required), required_unread=None)
+
+    def fail(code, message, *, diagnostics=None, exit_code=None):
+        metrics.update(outcome=code, evidence_diagnostics=diagnostics or {},
+                       elapsed_seconds=round(time.perf_counter() - started, 3))
+        if exit_code is not None:
+            metrics['exit_code'] = exit_code
+        save_run(lib, report_path, metrics)
+        raise RuntimeError(message)
+
+    if not exe:
+        fail('cli_unavailable', 'Codex CLI 설치와 로그인이 필요합니다.')
     with tempfile.TemporaryDirectory() as temp:
         base = Path(temp)
         save(base / 'schema.json', SCHEMA if fixed else ADAPTIVE_SCHEMA)
@@ -336,40 +368,40 @@ def request(lib, batch, data, *, fixed=False, report_path=None, required_ids=())
                '--skip-git-repo-check', '--sandbox', 'read-only', '-C', temp, '-m', model,
                '-c', 'mcp_servers.oi_replay=' + config, '--json',
                '--output-schema', str(base / 'schema.json'), '-o', str(base / 'answer.json'), '-']
-        started = time.perf_counter()
-        with (base / 'events').open('wb') as out:
-            proc = subprocess.run(cmd, input=prompt, cwd=temp, stdout=out, stderr=subprocess.PIPE,
-                                  timeout=900, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-        diagnostics = evidence_diagnostics(base / 'events', trace_path, proc.stderr)
+        events = base / 'events'
+        try:
+            with events.open('wb') as out:
+                proc = subprocess.run(cmd, input=prompt, cwd=temp, stdout=out, stderr=subprocess.PIPE,
+                                      timeout=900, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        except subprocess.TimeoutExpired as exc:
+            fail('cli_timeout', '첫 정리 Codex 실행 시간이 초과됐습니다.',
+                 diagnostics=evidence_diagnostics(events, trace_path, exc.stderr or b''))
+        except OSError:
+            fail('cli_launch_failed', '첫 정리 Codex 실행 도구를 시작하지 못했습니다.',
+                 diagnostics=evidence_diagnostics(events, trace_path))
+        diagnostics = evidence_diagnostics(events, trace_path, proc.stderr)
         if proc.returncode:
-            raise RuntimeError(f'첫 정리 Codex 실행 실패 (종료 {proc.returncode}, MCP 단계 {diagnostics})')
+            fail('cli_failed', f'첫 정리 Codex 실행 실패 (종료 {proc.returncode}, MCP 단계 {diagnostics})',
+                 diagnostics=diagnostics, exit_code=proc.returncode)
         calls = []
-        audited = audit_calls(base / 'events', [{'id': e.id, 'ai_input_action': e.action}
-                                                for e in batch.entries], completed_calls=calls)
-        result = json.loads((base / 'answer.json').read_text(encoding='utf-8'))
-        unread = required - read_content_ids(batch, calls)
-        if unread:
-            hold_unread_evidence(result, data, unread)
-        if not fixed:
-            validate_content_evidence(result, batch, calls)
-        metrics = dict(at=now(), stage='first_para', model=model, prompt_bytes=len(prompt),
-                       files=len(batch.entries), folders=len(data['folders']),
-                       evidence_mode='fixed' if fixed else 'weighted',
-                       evidence_budget=FIXED_EVIDENCE_LIMIT if fixed else READ_CREDITS,
-                       evidence_diagnostics=diagnostics, required_reads=len(required),
-                       required_unread=len(unread),
-                       elapsed_seconds=round(time.perf_counter() - started, 3), **audited)
-    if report_path is not None:
-        with report_path.open('x', encoding='utf-8') as stream:
-            json.dump({'metrics': metrics, 'result': result}, stream, ensure_ascii=False, indent=2)
-        return result
-    try:
-        logs = lib.home / 'logs'
-        logs.mkdir(exist_ok=True)
-        with (logs / 'ai-input-usage.jsonl').open('a', encoding='utf-8') as stream:
-            stream.write(json.dumps(metrics) + '\n')
-    except OSError:
-        logging.getLogger(__name__).warning('첫 정리 사용량 로그를 저장하지 못했습니다.')
+        try:
+            audited = audit_calls(events, [{'id': e.id, 'ai_input_action': e.action}
+                                           for e in batch.entries], completed_calls=calls)
+            metrics.update(audited)
+            result = json.loads((base / 'answer.json').read_text(encoding='utf-8'))
+            unread = required - read_content_ids(batch, calls)
+            metrics['required_unread'] = len(unread)
+            if unread:
+                hold_unread_evidence(result, data, unread)
+            if not fixed:
+                validate_content_evidence(result, batch, calls)
+        except (OSError, ValueError, KeyError, TypeError):
+            fail('response_invalid', '첫 정리 응답 또는 본문 근거가 유효하지 않습니다.',
+                 diagnostics=diagnostics)
+        metrics.update(outcome='completed_with_unread' if unread else 'completed',
+                       evidence_diagnostics=diagnostics,
+                       elapsed_seconds=round(time.perf_counter() - started, 3))
+    save_run(lib, report_path, metrics, result)
     return result
 
 
