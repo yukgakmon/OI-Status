@@ -89,6 +89,26 @@ class McpLibraryTest(unittest.IsolatedAsyncioTestCase):
                 error = await session.call_tool('get_pdf_page', {'record_id': 'unknown'})
                 self.assertTrue(error.isError)
 
+    async def test_first_sort_evidence_limit_is_enforced_by_mcp(self):
+        (self.source / 'note.md').write_text('synthetic note', encoding='utf-8')
+        self.library.capture()
+        note = self.library.db.execute("SELECT record_id FROM pc_pending WHERE state='pending'").fetchone()[0]
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=['-m', 'oi_status_pc.mcp_server', '--library', str(self.home),
+                  '--evidence-budget', '1', '--record-id', self.rid, '--record-id', note,
+                  '--content-record-id', self.rid, '--content-record-id', note],
+            env={**os.environ, 'PYTHONPATH': str(Path(__file__).resolve().parents[1] / 'src')})
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                info = await session.call_tool('get_pdf_info', {'record_id': self.rid})
+                page = await session.call_tool('get_pdf_page', {'record_id': self.rid})
+                extra = await session.call_tool('get_file_change', {'record_id': note})
+                repeated = await session.call_tool('get_pdf_page', {'record_id': self.rid})
+                self.assertFalse(info.isError or page.isError)
+                self.assertTrue(extra.isError and repeated.isError)
+
     async def test_captured_build_keeps_placement_and_enforces_mcp_input_policy(self):
         build = self.source / 'App' / 'build'
         build.mkdir(parents=True)
@@ -111,7 +131,7 @@ class McpLibraryTest(unittest.IsolatedAsyncioTestCase):
             'oi_status_pc.project_suggestions.suggest_links'), patch(
             'oi_status_pc.project_suggestions.suggest', return_value=None
         ):
-            codex_drafts.process_pending(self.library)
+            codex_drafts.process_pending(self.library, generate_fn=codex_drafts.generate)
         targets, summaries = next((targets, summaries) for targets, summaries in batches
                                   if any(item['id'] == ids['game-v1.zip'] for item in targets))
         self.assertEqual({item['file']: item['ai_input_action'] for item in targets},

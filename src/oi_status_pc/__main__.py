@@ -366,7 +366,7 @@ class Window(QMainWindow):
             note.setWordWrap(True)
             layout.addWidget(note)
         actions=QHBoxLayout()
-        ai=QPushButton('기록 정리하기')
+        ai=QPushButton('PARA 연결 정리하기')
         ai.setEnabled(bool(processable))
         ai.clicked.connect(lambda:(dialog.close(),self.first_use_ai()))
         actions.addWidget(ai)
@@ -760,7 +760,11 @@ class Window(QMainWindow):
     def resume_pending(self):
         if self._closed or self.capture_only:
             return
-        if (self.lib.db.execute("SELECT 1 FROM pc_pending WHERE state IN ('pending','baseline') LIMIT 1").fetchone() or len(candidates(self.lib))>=1) and self.auto_consent():
+        if not self.auto_consent():
+            return
+        from .first_sort import waiting
+        if (self.lib.db.execute("SELECT 1 FROM pc_pending WHERE state='pending' LIMIT 1").fetchone()
+                or waiting(self.lib.db).fetchone() or candidates(self.lib)):
             self.run_task(process_pending)
     def capture(self,trigger):
         auto=self.auto_consent() and not self.capture_only
@@ -795,7 +799,11 @@ class Window(QMainWindow):
                 dialog.setWindowTitle('AI 자료 정리')
                 dialog.setMinimumDuration(0)
                 self.collection_progress=dialog
-            if state.get('stage')=='links':
+            if state.get('stage')=='first_para':
+                dialog.setRange(0,max(1,total))
+                dialog.setValue(done)
+                dialog.setLabelText(f'첫 자료의 PARA 연결을 정리하고 있습니다 · {done}/{total}개 검토')
+            elif state.get('stage')=='links':
                 dialog.setRange(0,0)
                 dialog.setLabelText('기록 사이의 관계와 Project 연결을 정리하고 있습니다…')
             else:
@@ -1222,6 +1230,8 @@ class Window(QMainWindow):
         version_label+=' · '+('사용자 확정' if r['state']=='confirmed' else '초안')
         if error and error['state']=='policy_skipped':
             version_label+=' · AI 개별 분석 제외'
+        if error and error['state']=='initial_review':
+            version_label+=' · PARA 연결 확인 필요'
         self.preview.setHtml('<small>선택한 기록 · '+version_label+'</small><h3>'+escape(r['title'])+'</h3><p>'+
             escape(r['body']).replace('\n','<br>')+'</p><p>'+spaces+'</p><hr><small>원래 위치<br>'+
             escape(s['path'])+'<br>현재 파일<br>'+escape(s['current_path'])+

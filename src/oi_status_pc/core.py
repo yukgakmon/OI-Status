@@ -194,6 +194,7 @@ class Library:
         recovery.stage(batch_id, data, {
             'root_id': root['id'], 'path': str(path), 'name': path.name,
             'repo_path': rel, 'baseline': baseline, 'old_exists': bool(old),
+            'modified_ns': before.st_mtime_ns,
             'record_id': uid(), 'event_id': uid(),
             'file_id': prior[0] if prior else uid(),
             'new_file': not bool(prior),

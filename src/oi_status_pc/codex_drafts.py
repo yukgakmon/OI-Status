@@ -202,12 +202,28 @@ def process_pending(lib, batch_size=None, generate_fn=None, retry_failed=False, 
         batch_size = 20 if generate_fn is None or generate_fn is generate else 3
     if batch_size < 1:
         raise ValueError('batch_size must be positive')
+    first_message = ''
     if generate_fn is None:
+        from . import first_sort
+
+        baseline = first_sort.waiting(lib.db).fetchall()
+        if baseline:
+            first_message, complete = first_sort.process(lib, baseline, progress=progress)
+            if not complete:
+                return first_message
         generate_fn = generate
-    states = "('pending','baseline','failed','policy_skipped')" if retry_failed else "('pending','baseline')"
+        states = "('pending','failed','policy_skipped')" if retry_failed else "('pending')"
+        baseline_filter = """AND NOT EXISTS (
+            SELECT 1 FROM record_evidence re JOIN activity_event e ON e.id=re.activity_event_id
+            WHERE re.record_id=pc_pending.record_id AND e.kind='manual')"""
+    else:
+        states = "('pending','baseline','failed','policy_skipped')" if retry_failed else "('pending','baseline')"
+        baseline_filter = ''
     ids = [r[0] for r in lib.db.execute(
-        f'SELECT record_id FROM pc_pending WHERE state IN {states} ORDER BY rowid'
+        f'SELECT record_id FROM pc_pending WHERE state IN {states} {baseline_filter} ORDER BY rowid'
     )]
+    if first_message and not ids:
+        return first_message
     policy = None
     deferred = 0
     if generate_fn is generate:
@@ -250,7 +266,8 @@ def process_pending(lib, batch_size=None, generate_fn=None, retry_failed=False, 
                     "UPDATE pc_pending SET state='failed',error=? WHERE record_id=? AND state IN ('pending','baseline','failed','policy_skipped')",
                     [(str(exc), rid) for rid in batch],
                 )
-            return f'{completed}개 초안 완료, {len(batch)}개 처리 실패: {exc}'
+            message = f'{completed}개 초안 완료, {len(batch)}개 처리 실패: {exc}'
+            return ' · '.join(filter(None, (first_message, message)))
         completed += len(batch)
         if progress:
             progress(completed,len(ids),'records')
@@ -267,7 +284,9 @@ def process_pending(lib, batch_size=None, generate_fn=None, retry_failed=False, 
             accept(lib,proposal,proposal['name'],proposal['criterion'],creator='ai')
             created.append(proposal['name'])
         if created:
-            return (f'{completed}개 초안 처리 · Project 생성: ' + ', '.join(created) +
-                    (f' · AI 개별 처리 제외 {deferred}개' if deferred else ''))
+            message = (f'{completed}개 초안 처리 · Project 생성: ' + ', '.join(created) +
+                       (f' · AI 개별 처리 제외 {deferred}개' if deferred else ''))
+            return ' · '.join(filter(None, (first_message, message)))
     message = f'{completed}개 초안 처리 완료' if completed else '새로 처리할 기록이 없습니다.'
-    return message + (f' · AI 개별 처리 제외 {deferred}개' if deferred else '')
+    message += f' · AI 개별 처리 제외 {deferred}개' if deferred else ''
+    return ' · '.join(filter(None, (first_message, message)))

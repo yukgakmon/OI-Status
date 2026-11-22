@@ -113,12 +113,14 @@ class CapturedLibrary:
                 return output.getvalue()
 
 
-def build_server(home, allowed_ids=None, content_ids=None):
+def build_server(home, allowed_ids=None, content_ids=None, evidence_budget=None):
     library = CapturedLibrary(home)
     with closing(library.connect()) as db:
         policy = CapturedInputPolicy(db)
     allowed_ids = None if allowed_ids is None else set(allowed_ids)
     content_ids = None if content_ids is None else set(content_ids)
+    inspected = set()
+    requests = 0
     if allowed_ids is not None:
         original_source = library.source
         def selected_source(record_id):
@@ -131,9 +133,16 @@ def build_server(home, allowed_ids=None, content_ids=None):
         return policy.decision(record_id, source or library.source(record_id))['ai_input_action']
 
     def require_content(record_id):
+        nonlocal requests
         if ((content_ids is not None and record_id not in content_ids) or
                 input_action(record_id) != 'content_on_demand'):
             raise PermissionError('이 기록의 본문은 AI 입력 정책에 따라 조회할 수 없습니다.')
+        if evidence_budget is not None:
+            if (requests >= 2 * evidence_budget or
+                    (record_id not in inspected and len(inspected) >= evidence_budget)):
+                raise PermissionError('이 묶음의 추가 근거 조회 한도를 사용했습니다.')
+            inspected.add(record_id)
+            requests += 1
 
     def visible(record_id):
         try:
@@ -147,6 +156,8 @@ def build_server(home, allowed_ids=None, content_ids=None):
     @server.tool()
     async def search_context(query: str = '', offset: int = 0) -> dict:
         """Search record text and PARA context; paginate with offset. Read originals separately."""
+        if evidence_budget is not None:
+            return {'records': [], 'total': 0, 'next_offset': None}
         if offset < 0: raise ValueError('offset must be nonnegative')
         db=library.connect()
         try:
@@ -182,7 +193,10 @@ def build_server(home, allowed_ids=None, content_ids=None):
     async def get_file_change(record_id: str) -> dict:
         """Read the Git change for an existing record; binary diff is not semantic evidence."""
         require_content(record_id)
-        return library.change(record_id)
+        change = library.change(record_id)
+        if evidence_budget is not None and len(change['diff']) > 4000:
+            change.update(diff=change['diff'][:4000], truncated=True)
+        return change
 
     @server.tool()
     async def get_image(record_id: str) -> Image:
@@ -218,8 +232,12 @@ def main():
     parser.add_argument('--library', required=True, help='Existing private Library folder')
     parser.add_argument('--record-id', action='append')
     parser.add_argument('--content-record-id', action='append')
+    parser.add_argument('--evidence-budget', type=int, choices=range(0, 4))
     args = parser.parse_args()
-    build_server(args.library, args.record_id, args.content_record_id).run(transport='stdio')
+    content_ids = args.content_record_id
+    if args.evidence_budget is not None and content_ids is None:
+        content_ids = []
+    build_server(args.library, args.record_id, content_ids, args.evidence_budget).run(transport='stdio')
 
 
 if __name__ == '__main__':

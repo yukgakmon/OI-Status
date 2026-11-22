@@ -220,7 +220,8 @@ class CaptureRecovery:
                 self.db.execute("INSERT INTO pc_setting VALUES (?,?)",
                                 ('source:' + rid, json.dumps({
                                     'path': path, 'repo_path': payload['repo_path'],
-                                    'sha': job['sha256'], 'commit': oid}, ensure_ascii=False)))
+                                    'sha': job['sha256'], 'commit': oid,
+                                    'modified_ns': payload.get('modified_ns')}, ensure_ascii=False)))
                 self.db.execute("INSERT INTO git_capture_event VALUES (?,?,?)",
                                 (cid, eid, payload['repo_path']))
             for root_id in json.loads(batch['baseline_roots_json']):

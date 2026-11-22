@@ -1,0 +1,107 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from oi_status_pc import first_sort
+from oi_status_pc.codex_drafts import process_pending
+from oi_status_pc.core import Library
+from oi_status_pc.managed_workspace import ManagedWorkspace
+
+
+def proposal(name, folders=(), files=(), except_ids=()):
+    return dict(space_id='', kind='Project', name=name, topic='준비 자료',
+                reason='파일명과 폴더 구조에서 동일 작업 확인',
+                folder_ids=list(folders), file_ids=list(files), except_ids=list(except_ids))
+
+
+class FirstSortTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.source = self.root / 'source'
+        self.source.mkdir()
+        self.lib = Library(self.root / 'library')
+        self.lib.add_source(self.source, consent=True)
+        self.addCleanup(self.temp.cleanup)
+        self.addCleanup(self.lib.db.close)
+
+    def write(self, relative, content='synthetic'):
+        path = self.source / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding='utf-8')
+
+    def test_first_run_splits_mixed_folder_and_links_unread_cache_with_project(self):
+        for path in ('Game/ProjectSettings/ProjectVersion.txt', 'Game/Assets/setup.md',
+                     'Game/Library/cache.bin', 'Downloads/db-erd.md', 'Downloads/toeic.md',
+                     'Downloads/final.pdf', 'Downloads/.env', 'Desktop/db-report.md'):
+            self.write(path)
+        self.lib.capture()
+
+        def fake_request(lib, batch, data):
+            self.assertEqual(data['generated_folder_summaries'], [{'folder': 'Game/Library', 'file_count': 1}])
+            serialized = json.dumps(data)
+            self.assertNotIn('cache.bin', serialized)
+            self.assertNotIn('.env', serialized)
+            eligible = {entry.file: entry.id for entry in batch.entries}
+            game = [folder['id'] for folder in data['folders'] if folder['relative_folder'].startswith('Game/')]
+            return {'groups': [
+                proposal('Game', folders=game),
+                proposal('DB 과제', files=[eligible['db-erd.md'], eligible['db-report.md']]),
+                proposal('TOEIC', files=[eligible['toeic.md']]),
+            ]}
+
+        real_process = first_sort.process
+        requests = []
+
+        def intercepted_request(*args):
+            requests.append(True)
+            return fake_request(*args)
+
+        def process(lib, records, progress=None):
+            return real_process(lib, records, progress=progress, request_fn=intercepted_request)
+
+        with patch.object(first_sort, 'process', side_effect=process), patch(
+                'oi_status_pc.codex_drafts.generate', side_effect=AssertionError('File drafts ran')):
+            result = process_pending(self.lib)
+        self.assertIn('첫 PARA 연결 6개 제안', result)
+        self.assertEqual(len(requests), 1)
+        links = dict(self.lib.db.execute("""
+            SELECT r.title,p.name FROM para_link l JOIN para_space p ON p.id=l.para_space_id
+            JOIN record r ON r.id=l.record_id WHERE l.state='proposed'
+        """))
+        self.assertEqual(links['cache.bin'], 'Game')
+        self.assertEqual(links['db-erd.md'], links['db-report.md'])
+        self.assertNotIn('final.pdf', links)
+        self.assertNotIn('.env', links)
+        self.assertEqual(len(ManagedWorkspace(self.lib).candidates()), 8)
+        self.assertEqual(first_sort.waiting(self.lib.db).fetchall(), [])
+
+    def test_invalid_later_batch_leaves_it_waiting_without_repeating_completed_work(self):
+        self.write('A/first.md')
+        self.write('B/second.md')
+        self.lib.capture()
+        attempted = []
+
+        def fail_second(lib, batch, data):
+            attempted.append(batch.entries[0].file)
+            if len(attempted) == 2:
+                return {'groups': [proposal('Invalid', files=['outside-the-batch'])]}
+            return {'groups': [proposal('A', folders=[data['folders'][0]['id']])]}
+
+        with patch.object(first_sort, 'MAX_RECORDS', 1):
+            _message, complete = first_sort.process(
+                self.lib, first_sort.waiting(self.lib.db).fetchall(), request_fn=fail_second)
+        self.assertFalse(complete)
+        self.assertEqual(len(first_sort.waiting(self.lib.db).fetchall()), 1)
+        self.assertEqual(self.lib.db.execute('SELECT COUNT(*) FROM para_link').fetchone()[0], 1)
+
+        def retry(lib, batch, data):
+            self.assertEqual(batch.entries[0].file, 'second.md')
+            return {'groups': []}
+
+        _message, complete = first_sort.process(
+            self.lib, first_sort.waiting(self.lib.db).fetchall(), request_fn=retry)
+        self.assertTrue(complete)
+        self.assertEqual(first_sort.waiting(self.lib.db).fetchall(), [])
