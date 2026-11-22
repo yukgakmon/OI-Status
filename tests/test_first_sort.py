@@ -105,3 +105,29 @@ class FirstSortTest(unittest.TestCase):
             self.lib, first_sort.waiting(self.lib.db).fetchall(), request_fn=retry)
         self.assertTrue(complete)
         self.assertEqual(first_sort.waiting(self.lib.db).fetchall(), [])
+
+    def test_conflicting_title_can_be_excluded_and_reassigned_using_verified_content(self):
+        from oi_status_pc.mcp_server import CapturedLibrary
+
+        self.write('DB과제/erd.md')
+        self.write('DB과제/DB과제_최종.md', 'TOEIC 오답 기록')
+        self.lib.capture()
+        batches, _ = first_sort.plan(self.lib, first_sort.waiting(self.lib.db).fetchall())
+        batch = batches[0]
+        data = first_sort.payload(self.lib, batch)
+        misleading = next(entry.id for entry in batch.entries if entry.file == 'DB과제_최종.md')
+        result = {'groups': [
+            dict(proposal('DB 과제', folders=['f1'], except_ids=[misleading]), content_ids=[]),
+            dict(proposal('TOEIC', files=[misleading]), content_ids=[misleading]),
+        ]}
+        with self.assertRaisesRegex(ValueError, 'MCP 조회'):
+            first_sort.validate_content_evidence(result, batch, [])
+        change = CapturedLibrary(self.lib.home).change(misleading)
+        self.assertIn('TOEIC 오답 기록', change['diff'])
+        first_sort.validate_content_evidence(result, batch, [('get_file_change', misleading)])
+        self.assertEqual(first_sort.apply_proposals(self.lib, batch, data, result), 2)
+        names = dict(self.lib.db.execute("""
+            SELECT r.title,p.name FROM para_link l JOIN para_space p ON p.id=l.para_space_id
+            JOIN record r ON r.id=l.record_id
+        """))
+        self.assertEqual(names, {'erd.md': 'DB 과제', 'DB과제_최종.md': 'TOEIC'})

@@ -109,6 +109,27 @@ class McpLibraryTest(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(info.isError or page.isError)
                 self.assertTrue(extra.isError and repeated.isError)
 
+    async def test_weighted_budget_allows_four_different_text_reads_but_charges_images_more(self):
+        for i in range(5):
+            (self.source / f'note{i}.md').write_text(str(i), encoding='utf-8')
+        self.library.capture()
+        notes = [row[0] for row in self.library.db.execute(
+            "SELECT record_id FROM pc_pending WHERE state='pending' ORDER BY rowid")]
+        args = ['-m', 'oi_status_pc.mcp_server', '--library', str(self.home), '--read-credits', '7']
+        for rid in [*notes, self.rid]:
+            args.extend(['--record-id', rid, '--content-record-id', rid])
+        params = StdioServerParameters(command=sys.executable, args=args,
+            env={**os.environ, 'PYTHONPATH': str(Path(__file__).resolve().parents[1] / 'src')})
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                for rid in notes[:4]:
+                    self.assertFalse((await session.call_tool('get_file_change', {'record_id': rid})).isError)
+                duplicate = await session.call_tool('get_file_change', {'record_id': notes[0]})
+                self.assertTrue(duplicate.isError)
+                self.assertFalse((await session.call_tool('get_pdf_page', {'record_id': self.rid})).isError)
+                self.assertTrue((await session.call_tool('get_file_change', {'record_id': notes[4]})).isError)
+
     async def test_captured_build_keeps_placement_and_enforces_mcp_input_policy(self):
         build = self.source / 'App' / 'build'
         build.mkdir(parents=True)

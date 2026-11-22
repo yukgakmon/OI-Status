@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 from collections import Counter, defaultdict
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -20,7 +21,8 @@ from .core import now, uid
 VISIBLE = {'content_on_demand', 'metadata_only'}
 MAX_RECORDS = 80
 MAX_LIST_BYTES = 18_000
-EVIDENCE_BUDGET = 3
+FIXED_EVIDENCE_LIMIT = 3
+READ_CREDITS = 16
 PARA_KINDS = {'Project', 'Area', 'Recource', 'Archive'}
 
 
@@ -178,6 +180,36 @@ Project는 목표나 산출물이 있는 작업, Area는 지속적인 책임, Re
 파일별 제목, 개요, 숨겨진 파일이나 실제 이동은 출력하지 않는다.
 """
 
+ADAPTIVE_INSTRUCTIONS = INSTRUCTIONS.replace(
+    '목록으로 부족할 때만 content_on_demand 파일 중 판단에 가장 도움 되는 자료를 최대 3개 선택해 MCP로 조회한다.',
+    """목록만으로 충분하면 조회 없이 연결한다. 같은 요청 안에서 content_on_demand 자료를 필요한 만큼 골라 확인한다.
+근거 예산은 {credits}점이다. 텍스트 발췌와 PDF 정보는 1점, PDF 한 페이지와 이미지는 3점이다.
+그럴듯한 파일명 하나가 여러 파일의 소속을 좌우하거나 경로·형식·이름 단서가 충돌하면 본문을 먼저 대조한다.
+그룹의 핵심 근거가 아직 부족하면 전체 폴더를 판단하지 말고 근거가 있는 파일만 연결한다.
+본문의 주된 내용이 파일명과 어긋나면 그 파일만 except_ids로 분리하고, 내용과 다른 자료가 뒷받침하는 작업에 연결하거나 보류한다.
+content_ids에는 실제 본문을 조회해 그룹의 근거로 삼은 기록 ID만 넣는다. 목록 근거만 쓴 그룹은 빈 배열이다.""")
+ADAPTIVE_SCHEMA = deepcopy(SCHEMA)
+_group_schema = ADAPTIVE_SCHEMA['properties']['groups']['items']
+_group_schema['required'].append('content_ids')
+_group_schema['properties']['content_ids'] = {'type': 'array', 'items': {'type': 'string'}}
+
+
+def validate_content_evidence(result, batch, calls):
+    """A content claim must have a successful matching body or visual read."""
+    by_id = {entry.id: entry for entry in batch.entries if entry.action == 'content_on_demand'}
+    allowed = set()
+    for tool, rid in calls:
+        entry = by_id.get(rid)
+        if not entry:
+            continue
+        ext = PurePosixPath(entry.file).suffix.casefold()
+        expected = ('get_pdf_page' if ext == '.pdf' else
+                    'get_image' if ext in ('.png', '.jpg', '.jpeg', '.webp') else 'get_file_change')
+        if tool == expected:
+            allowed.add(rid)
+    if any(not set(group['content_ids']) <= allowed for group in result['groups']):
+        raise ValueError('첫 PARA 제안의 본문 근거가 실제 MCP 조회와 일치하지 않습니다.')
+
 
 def payload(lib, batch):
     folders = {}
@@ -212,7 +244,7 @@ def payload(lib, batch):
             'existing_spaces': relevant[:12]}
 
 
-def request(lib, batch, data, evidence_budget=EVIDENCE_BUDGET):
+def request(lib, batch, data, *, fixed=False, report_path=None):
     from .codex_drafts import audit_calls, save
 
     exe = shutil.which('codex.exe') or shutil.which('codex')
@@ -222,12 +254,14 @@ def request(lib, batch, data, evidence_budget=EVIDENCE_BUDGET):
     if not exe:
         raise RuntimeError('Codex CLI 설치와 로그인이 필요합니다.')
     model = os.environ.get('OI_CODEX_MODEL', 'gpt-5.6-sol')
-    prompt = (INSTRUCTIONS + json.dumps(data, ensure_ascii=False, separators=(',', ':'))).encode('utf-8')
+    instructions = INSTRUCTIONS if fixed else ADAPTIVE_INSTRUCTIONS.format(credits=READ_CREDITS)
+    prompt = (instructions + json.dumps(data, ensure_ascii=False, separators=(',', ':'))).encode('utf-8')
     with tempfile.TemporaryDirectory() as temp:
         base = Path(temp)
-        save(base / 'schema.json', SCHEMA)
+        save(base / 'schema.json', SCHEMA if fixed else ADAPTIVE_SCHEMA)
         args = ['-m', 'oi_status_pc.mcp_server', '--library', str(lib.home),
-                '--evidence-budget', str(evidence_budget)]
+                *(['--evidence-budget', str(FIXED_EVIDENCE_LIMIT)] if fixed else
+                  ['--read-credits', str(READ_CREDITS)])]
         for entry in batch.entries:
             args.extend(['--record-id', entry.id])
             if entry.action == 'content_on_demand':
@@ -245,13 +279,21 @@ def request(lib, batch, data, evidence_budget=EVIDENCE_BUDGET):
                                   timeout=900, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         if proc.returncode:
             raise RuntimeError('첫 정리 Codex 실행 실패. 로그인, 모델 접근 및 사용량을 확인하세요.')
+        calls = []
         audited = audit_calls(base / 'events', [{'id': e.id, 'ai_input_action': e.action}
-                                                for e in batch.entries])
+                                                for e in batch.entries], completed_calls=calls)
         result = json.loads((base / 'answer.json').read_text(encoding='utf-8'))
+        if not fixed:
+            validate_content_evidence(result, batch, calls)
         metrics = dict(at=now(), stage='first_para', model=model, prompt_bytes=len(prompt),
                        files=len(batch.entries), folders=len(data['folders']),
-                       evidence_budget=evidence_budget,
+                       evidence_mode='fixed' if fixed else 'weighted',
+                       evidence_budget=FIXED_EVIDENCE_LIMIT if fixed else READ_CREDITS,
                        elapsed_seconds=round(time.perf_counter() - started, 3), **audited)
+    if report_path is not None:
+        with report_path.open('x', encoding='utf-8') as stream:
+            json.dump({'metrics': metrics, 'result': result}, stream, ensure_ascii=False, indent=2)
+        return result
     try:
         logs = lib.home / 'logs'
         logs.mkdir(exist_ok=True)

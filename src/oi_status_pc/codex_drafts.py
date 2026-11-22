@@ -71,13 +71,15 @@ def apply(lib, proposals, allowed):
                 lib.db.execute('INSERT INTO context_question(id,record_id,question,created_at) VALUES (?,?,?,?)',(uid(),rid,p['question'],now()))
             lib.db.execute("UPDATE pc_pending SET state=?,error=NULL WHERE record_id=?",('ready',rid))
 
-def audit_calls(path, targets):
+def audit_calls(path, targets, *, completed_calls=None):
     calls=[];usage=[]
     for line in path.read_text(encoding='utf-8').splitlines():
         event=json.loads(line);item=event.get('item',{})
         if event.get('type')=='turn.completed':usage.append(event.get('usage'))
         if event.get('type')=='item.completed' and item.get('type')=='mcp_tool_call' and item.get('server')=='oi_replay' and item.get('status')=='completed' and not item.get('error') and not (item.get('result') or {}).get('isError'):
             calls.append((item['tool'],item['arguments'].get('record_id')))
+    if completed_calls is not None:
+        completed_calls.extend(calls)
     missing=[]
     for target in targets:
         if 'ai_input_action' in target:
