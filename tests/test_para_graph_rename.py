@@ -9,7 +9,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QDialog, QListWidget
 
 from oi_status_pc.core import Library
 from oi_status_pc.para_graph import GRAPH_FILES, PAGE_SIZE, ParaGraph
@@ -143,6 +143,8 @@ class ParaGraphRenameTest(unittest.TestCase):
             self.assertIn(topic,graph.nodes)
             self.assertEqual(graph.catalog.topics[project]['개발'],3)
             self.assertEqual(graph.tree.topLevelItem(0).childCount(),0)
+            self.assertEqual(graph.layout().count(),2)
+            self.assertIs(graph.stack.currentWidget(),graph.view)
 
             graph.view.resetTransform()
             graph.view.scale(2.5,2.5)
@@ -164,6 +166,8 @@ class ParaGraphRenameTest(unittest.TestCase):
             self.assertFalse(any(key[0]=='record' and key[1].startswith('cache-') for key in graph.nodes))
 
             graph.show_tree()
+            self.assertTrue(graph.tree_button.isChecked())
+            self.assertIs(graph.stack.currentWidget(),graph.tree)
             branch=graph.tree.currentItem()
             self.assertEqual(graph.tree_key(branch),('topic',project,'개발'))
             self.assertEqual(branch.childCount(),PAGE_SIZE+1)
@@ -177,6 +181,7 @@ class ParaGraphRenameTest(unittest.TestCase):
             graph.activate_tree_item(more,0)
             self.assertEqual(branch.childCount(),PAGE_SIZE*2+1)
             graph.show_graph()
+            self.assertTrue(graph.graph_button.isChecked())
             self.assertEqual(graph.scope,('topic',project,'개발'))
             graph.go_up()
             self.assertEqual(graph.scope,('space',project))
@@ -221,6 +226,15 @@ class ParaGraphRenameTest(unittest.TestCase):
             graph.view.scale(2.5,2.5)
             graph.zoom_graph(graph.nodes[bridge].pos())
             self.assertIn(('record','brand'),graph.nodes)
+            def open_evidence(dialog):
+                files=dialog.findChild(QListWidget)
+                self.assertEqual(files.count(),1)
+                self.assertEqual(files.item(0).text(),'브랜딩 문서')
+                files.itemActivated.emit(files.item(0))
+            with patch.object(QDialog,'exec',new=open_evidence), patch.object(
+                    graph,'preview_record') as preview:
+                graph.activate_node(bridge)
+                preview.assert_called_once_with(('record','brand'))
             graph.close()
 
             tutorials=lib.project('사용 안내', '사용자 교육')

@@ -11,8 +11,8 @@ from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QFont, QPen, QPainter, QPainterPath, QDesktopServices, QPixmap
 from PySide6.QtWidgets import (QApplication, QWidget, QHBoxLayout, QVBoxLayout, QLabel, QPushButton,
     QGraphicsScene, QGraphicsView, QGraphicsItem, QListWidget,
-    QListWidgetItem, QSplitter, QMessageBox,QDialog,QTextBrowser,QInputDialog,QMenu,
-    QStackedWidget, QTreeWidget, QTreeWidgetItem)
+    QListWidgetItem, QMessageBox,QDialog,QTextBrowser,QInputDialog,QMenu,
+    QButtonGroup, QSizePolicy, QStackedWidget, QTreeWidget, QTreeWidgetItem)
 
 
 PAGE_SIZE = 100
@@ -81,14 +81,20 @@ class ParaGraph(QWidget):
         layout=QVBoxLayout(self)
         bar=QHBoxLayout()
         layout.addLayout(bar)
-        bar.addWidget(QLabel('Library   /   PARA'))
-        graph_button=QPushButton('그래프')
-        graph_button.clicked.connect(self.show_graph)
-        bar.addWidget(graph_button)
-        tree_button=QPushButton('프로젝트 트리')
-        tree_button.clicked.connect(self.show_tree)
-        bar.addWidget(tree_button)
-        bar.addStretch()
+        modes=QButtonGroup(self)
+        self.graph_button=QPushButton('그래프')
+        self.graph_button.clicked.connect(self.show_graph)
+        self.tree_button=QPushButton('프로젝트 트리')
+        self.tree_button.clicked.connect(self.show_tree)
+        for button in (self.graph_button,self.tree_button):
+            button.setCheckable(True)
+            modes.addButton(button)
+            bar.addWidget(button)
+        self.graph_button.setChecked(True)
+        self.location=QLabel('PARA')
+        self.location.setTextFormat(Qt.TextFormat.PlainText)
+        self.location.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Preferred)
+        bar.addWidget(self.location,1)
         create=QPushButton('＋ 프로젝트')
         create.clicked.connect(self.create_project)
         bar.addWidget(create)
@@ -104,13 +110,8 @@ class ParaGraph(QWidget):
         reset=QPushButton('전체 보기')
         reset.clicked.connect(self.reset)
         bar.addWidget(reset)
-        self.location=QLabel()
-        self.location.setTextFormat(Qt.TextFormat.PlainText)
-        layout.addWidget(self.location)
         self.stack=QStackedWidget()
         layout.addWidget(self.stack,1)
-        split=QSplitter()
-        self.stack.addWidget(split)
         self.scene=QGraphicsScene(self)
         self.view=Canvas(self.scene)
         self.view.setMouseTracking(True)
@@ -122,28 +123,8 @@ class ParaGraph(QWidget):
         self.view.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
         self.view.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.view.setBackgroundBrush(QColor('#202027'))
-        split.addWidget(self.view)
-        side=QWidget()
-        box=QVBoxLayout(side)
-        self.heading=QLabel()
-        self.heading.setTextFormat(Qt.TextFormat.PlainText)
-        self.heading.setWordWrap(True)
-        self.heading.setStyleSheet('font-size:17px;font-weight:bold;padding:8px')
-        box.addWidget(self.heading)
-        self.local=QPushButton('이 위치를 트리에서 보기')
-        self.local.clicked.connect(self.show_tree)
-        box.addWidget(self.local)
-        self.links=QListWidget()
-        self.links.itemClicked.connect(self.activate_link)
-        box.addWidget(self.links)
-        self.open_file=QPushButton('원본 파일 열기')
-        self.open_file.clicked.connect(self.open_original)
-        box.addWidget(self.open_file)
-        split.addWidget(side)
-        split.setSizes([850,260])
-        hint=QLabel('휠로 확대해 기록 보기   ·   주황색 점에서 공유 자료 확인')
-        hint.setStyleSheet('color:#6a6478')
-        layout.addWidget(hint)
+        self.graph_button.setToolTip('휠로 확대해 기록 보기 · 주황색 점에서 공유 자료 확인')
+        self.stack.addWidget(self.view)
         self.tree=QTreeWidget()
         self.tree.setColumnCount(3)
         self.tree.setHeaderLabels(['프로젝트 및 파일','기록 수','수집한 폴더'])
@@ -196,7 +177,9 @@ class ParaGraph(QWidget):
         return '연결 대기'
 
     def update_location(self):
-        self.location.setText('PARA' + ''.join('  /  '+self.scope_name(k) for k in self.trail(self.scope)))
+        path='PARA' + ''.join('  /  '+self.scope_name(k) for k in self.trail(self.scope))
+        self.location.setText(path)
+        self.location.setToolTip(path)
         self.up.setEnabled(self.scope is not None)
         kind=self.browser.kind(self.selected_key[1]) if self.selected_key and self.selected_key[0]=='space' else None
         self.topic_button.setEnabled(kind=='Project')
@@ -220,7 +203,8 @@ class ParaGraph(QWidget):
 
     def show_graph(self):
         if self.stack.currentWidget()!=self.tree:return
-        self.stack.setCurrentIndex(0)
+        self.stack.setCurrentWidget(self.view)
+        self.graph_button.setChecked(True)
         self.render_graph()
         self.update_location()
 
@@ -229,6 +213,7 @@ class ParaGraph(QWidget):
         if self.zoom_scope and self.zoom_scope[0]!='shared' and self.selected_key in self.zoom_nodes:
             self.scope=self.zoom_scope
         self.stack.setCurrentWidget(self.tree)
+        self.tree_button.setChecked(True)
         self.sync_tree()
         self.update_location()
 
@@ -242,7 +227,6 @@ class ParaGraph(QWidget):
         self.rendered_scope=self.scope
         if self.catalog is None:
             self.catalog=self.browser.graph_catalog()
-        self.names={}
         self.neighbors=defaultdict(dict)
         self.nodes={}
         self.lines={}
@@ -268,9 +252,8 @@ class ParaGraph(QWidget):
                 overflow=self.add_topics(scope,(0,0),GRAPH_TOPICS)
             overflow=self.add_records(scope) or overflow
 
-        self.local.setText('트리에서 전체 항목 보기' if overflow else '이 위치를 트리에서 보기')
-        self.selected_key=self.selected_key if self.selected_key in self.names else scope
-        self.describe(self.selected_key)
+        self.tree_button.setToolTip('트리에서 전체 항목 보기' if overflow else '이 위치를 트리에서 보기')
+        self.selected_key=self.selected_key if self.selected_key in self.nodes else scope
         self.reveal(self.selected_key)
         if same_scope:
             self.view.setSceneRect(self.scene.itemsBoundingRect().adjusted(-42,-42,42,42))
@@ -382,11 +365,10 @@ class ParaGraph(QWidget):
         self.halos[key]=halo
 
     def dot(self,key,title,point,color,radius,count=None):
-        self.names[key]=title if count is None else f'{title} · {count:,}개'
         dot=self.scene.addEllipse(-radius,-radius,2*radius,2*radius,QPen(Qt.PenStyle.NoPen),QColor(color))
         dot.setPos(*point)
         dot.setZValue(1)
-        dot.setToolTip(self.names[key])
+        dot.setToolTip(title if count is None else f'{title} · {count:,}개')
         dot.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable)
         dot.setData(0,key)
         self.nodes[key]=dot
@@ -404,6 +386,7 @@ class ParaGraph(QWidget):
         if proposed:pen.setStyle(Qt.PenStyle.DashLine)
         start,end=self.nodes[a].pos(),self.nodes[b].pos()
         line=self.scene.addLine(start.x(),start.y(),end.x(),end.y(),pen)
+        line.setToolTip(self.neighbors[a][b])
         line.setZValue(-1)
         line.setData(1,color)
         self.lines[a,b]=line
@@ -485,7 +468,6 @@ class ParaGraph(QWidget):
                 self.neighbors[b].pop(a,None)
         for key in self.zoom_nodes:
             self.scene.removeItem(self.nodes.pop(key))
-            self.names.pop(key)
             self.neighbors.pop(key,None)
         self.scene.blockSignals(False)
         if self.selected_key in self.zoom_nodes:self.selected_key=self.scope
@@ -497,44 +479,40 @@ class ParaGraph(QWidget):
             self.view.setSceneRect(self.view.sceneRect().united(
                 self.scene.itemsBoundingRect().adjusted(-35,-35,35,35)))
         self.label_state=None
-        self.describe(self.selected_key)
 
     def selection_changed(self):
         items=self.scene.selectedItems()
         if not items:return
         key=tuple(items[0].data(0))
         self.selected_key=key
-        self.describe(key)
         self.update_location()
 
-    def describe(self,key):
-        self.heading.setText(self.names.get(key,'프로젝트를 선택하세요'))
-        self.open_file.setVisible(bool(key and key[0]=='record'))
-        self.links.clear()
-        if not key:return
-        for other,reason in self.neighbors[key].items():
-            self.link_row(other,self.names[other],reason)
-        if key in self.shared:
-            for rid,title in self.browser.titles(self.shared[key]).items():
-                self.link_row(('record',rid),title,'연결 근거 열기')
-        if key[0]=='record':
-            for row in self.browser.record_scopes(key[1]):
-                destination=('topic',row['id'],row['topic']) if row['topic'] else ('space',row['id'])
-                if destination!=self.scope:
-                    title=row['name']+(' / '+row['topic'] if row['topic'] else '')
-                    self.link_row(destination,title,'함께 연결된 공간')
-
-    def link_row(self,key,title,reason):
-        row=QListWidgetItem(title+'\n'+reason)
-        row.setData(256,key)
-        self.links.addItem(row)
-
-    def activate_link(self,item):
-        key=tuple(item.data(256))
-        if key[0]=='record' and self.selected_key in self.shared:
-            self.preview_record(key)
-        else:
-            self.select(key,True)
+    def show_shared(self,key):
+        dialog=QDialog(self)
+        dialog.setWindowTitle('연결 근거')
+        dialog.resize(460,300)
+        layout=QVBoxLayout(dialog)
+        endpoints=QLabel(' ↔ '.join(self.scope_name(node) for node in self.neighbors[key]
+                                    if node[0] in ('space','topic')))
+        endpoints.setTextFormat(Qt.TextFormat.PlainText)
+        endpoints.setWordWrap(True)
+        layout.addWidget(endpoints)
+        records=QListWidget()
+        records.setAccessibleName('연결 근거 파일')
+        for rid,title in self.browser.titles(self.shared[key]).items():
+            item=QListWidgetItem(title,records)
+            item.setData(Qt.ItemDataRole.UserRole,rid)
+        layout.addWidget(records)
+        open_file=QPushButton('선택한 파일 열기')
+        open_file.setEnabled(False)
+        records.currentItemChanged.connect(lambda item,_:open_file.setEnabled(item is not None))
+        def open_record(item):
+            if item is not None:
+                self.preview_record(('record',item.data(Qt.ItemDataRole.UserRole)))
+        records.itemActivated.connect(open_record)
+        open_file.clicked.connect(lambda:open_record(records.currentItem()))
+        layout.addWidget(open_file)
+        dialog.exec()
 
     def select(self,key,center=False):
         key=tuple(key)
@@ -559,7 +537,9 @@ class ParaGraph(QWidget):
     def activate_node(self,key):
         if key[0]=='record':
             self.preview_record(key)
-        elif key[0]!='shared' and key!=self.scope:
+        elif key[0]=='shared':
+            self.show_shared(key)
+        elif key!=self.scope:
             self.open_scope(key)
 
     def tree_row(self,parent,key,title,count=None,branch=False):
@@ -735,7 +715,19 @@ class ParaGraph(QWidget):
         change=menu.addAction('이 기록의 PARA 연결 바꾸기')
         hold=menu.addAction('현재 연결을 보류')
         hold.setEnabled(bool(links))
+        destinations={}
+        spaces=self.browser.record_scopes(record_id)
+        if len(spaces)>1:
+            linked=menu.addMenu('함께 연결된 공간')
+            for row in spaces:
+                topic=row['topic']
+                label=f"{row['name']} / {topic}" if topic else row['name']
+                scope=('topic',row['id'],topic) if topic else ('space',row['id'])
+                destinations[linked.addAction(label)]=scope
         action=menu.exec(position)
+        if action in destinations:
+            self.open_scope(destinations[action])
+            return
         if action not in (change,hold):return
         if self.lib.db.execute("SELECT 1 FROM pc_managed_transfer WHERE record_id=? AND state='completed'",
                                (record_id,)).fetchone():
@@ -878,8 +870,3 @@ class ParaGraph(QWidget):
             source=self.lib.source(record_id)
             if source.get('path'):return Path(source['path'])
         return None
-
-    def open_original(self):
-        path=self.original_path(self.selected_key[1])
-        if path is None or not path.is_file() or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
-            QMessageBox.information(self,'원본 파일','현재 원본 위치에서 파일을 열 수 없어요.')
