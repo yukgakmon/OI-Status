@@ -1,14 +1,14 @@
 from pathlib import Path
 from datetime import datetime
-import shutil
 import subprocess
 import sys
-from PySide6.QtCore import QSettings, QStandardPaths, Qt, QUrl
+from PySide6.QtCore import QProcess, QProcessEnvironment, QSettings, QStandardPaths, Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QDesktopServices, QPen
 from PySide6.QtWidgets import (QCheckBox, QDialog, QFileDialog, QHBoxLayout, QInputDialog,
     QGraphicsScene, QGraphicsView, QLabel, QPushButton, QScrollArea, QStackedWidget,
     QVBoxLayout, QWidget, QMessageBox)
 from .core import Library
+from .codex_cli import login_required, resolve_codex
 from .folder_recommendations import recommend_folders
 
 
@@ -184,17 +184,62 @@ def setup_library(fresh_test=False):
     ai_help = QPushButton('Codex 설치 안내 열기')
     ai_help.clicked.connect(lambda: QDesktopServices.openUrl(QUrl('https://developers.openai.com/codex/cli/')))
     ai_layout.addWidget(ai_help)
-    ai_check = QPushButton('설치 상태 다시 확인')
-    def check_ai():
-        installed = bool(shutil.which('codex.exe') or shutil.which('codex'))
-        ai_status.setText('Codex 실행 도구가 설치되어 있습니다. 계정 로그인과 OI Status 연결은 첫 정리 때 확인합니다.'
-                          if installed else 'Codex 실행 도구를 찾지 못했습니다. AI 없이 자료를 먼저 모으거나 설치 안내를 열 수 있습니다.')
-        if not installed:
+    ai_check = QPushButton('Codex 상태 다시 확인')
+    login_probe = QProcess(dialog)
+    login_probe.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+    probe_timeout = QTimer(dialog)
+    probe_timeout.setSingleShot(True)
+    probe_timeout.setInterval(5000)
+    probe_timeout.timeout.connect(login_probe.kill)
+
+    def show_ai_status(message, available):
+        probe_timeout.stop()
+        ai_check.setEnabled(True)
+        ai_status.setText(message)
+        if not available:
             ai_auto.setChecked(False)
-        ai_auto.setEnabled(installed)
+        ai_auto.setEnabled(available)
+
+    def login_checked(code, exit_status):
+        output = bytes(login_probe.readAllStandardOutput())
+        if code == 0 and exit_status == QProcess.ExitStatus.NormalExit:
+            show_ai_status('Codex CLI 로그인 확인됨. 자동 정리를 사용할 수 있어요.', True)
+        elif login_required(output):
+            show_ai_status('Codex CLI가 설치되어 있어요. 터미널에서 codex login을 한 뒤 다시 확인하세요.', False)
+        else:
+            show_ai_status('Codex CLI는 찾았지만 로그인 상태를 확인하지 못했어요. 다시 확인하거나 자료를 먼저 모을 수 있어요.', True)
+
+    def probe_failed(error):
+        if error == QProcess.ProcessError.FailedToStart:
+            show_ai_status('Codex CLI 경로는 찾았지만 실행하지 못했어요.', False)
+
+    def check_ai():
+        if login_probe.state() != QProcess.ProcessState.NotRunning:
+            return
+        cli = resolve_codex()
+        if cli is None:
+            show_ai_status('Codex CLI 실행 파일을 찾지 못했어요. AI 없이 자료를 먼저 모을 수 있어요.', False)
+            return
+        environment = QProcessEnvironment()
+        for name, value in cli.env.items():
+            environment.insert(name, value)
+        login_probe.setProcessEnvironment(environment)
+        ai_status.setText('Codex CLI 로그인 상태를 확인하고 있어요.')
+        ai_check.setEnabled(False)
+        probe_timeout.start()
+        login_probe.start(cli.executable, ['login', 'status'])
+
+    def cancel_login_check(_result):
+        probe_timeout.stop()
+        if login_probe.state() != QProcess.ProcessState.NotRunning:
+            login_probe.kill()
+            login_probe.waitForFinished(1000)
+
+    login_probe.finished.connect(login_checked)
+    login_probe.errorOccurred.connect(probe_failed)
+    dialog.finished.connect(cancel_login_check)
     ai_check.clicked.connect(check_ai)
     ai_layout.addWidget(ai_check)
-    check_ai()
     login_auto = QCheckBox('Windows 로그인 때 앱을 열어 수집·정리')
     login_auto.setChecked(not fresh_test)
     review_layout.addWidget(login_auto)

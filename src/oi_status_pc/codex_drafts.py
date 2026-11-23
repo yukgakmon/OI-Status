@@ -1,7 +1,6 @@
 import json
 import logging
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -9,6 +8,7 @@ import time
 from pathlib import Path
 from .core import uid, now
 from .ai_input_policy import CapturedInputPolicy
+from .codex_cli import login_required, resolve_codex
 from .prompt_text import load_prompt
 
 FIELDS = ('record_id','title','body','project_id','reason','question','decision','topic','category')
@@ -156,11 +156,9 @@ def generate(lib, ids, policy=None, report_path=None):
     prompt = INSTRUCTIONS + json.dumps(dict(records=targets, projects=projects,
                                             folder_summaries=folder_summaries,
                                             existing_topics=topics), ensure_ascii=False)
-    exe = shutil.which('codex.exe')
-    if not exe:
-        exe = next(Path(os.environ.get('APPDATA','.')).glob('npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/*/bin/codex.exe'),None)
-    if not exe:
-        raise RuntimeError('Codex CLI 설치와 로그인이 필요합니다.')
+    cli = resolve_codex()
+    if not cli:
+        raise RuntimeError('Codex CLI 실행 파일을 찾지 못했습니다.')
     with tempfile.TemporaryDirectory() as scratch:
         base = Path(scratch)
         save(base/'schema.json', SCHEMA)
@@ -170,12 +168,14 @@ def generate(lib, ids, policy=None, report_path=None):
             if t['ai_input_action'] == 'content_on_demand':
                 args.extend(['--content-record-id',t['id']])
         config = '{command='+json.dumps(sys.executable)+',args='+json.dumps(args)+',env={PYTHONPATH='+json.dumps(str(Path(__file__).resolve().parents[1]))+'}}'
-        cmd = [str(exe),'exec','--ignore-user-config','--ephemeral','--skip-git-repo-check','--approve-for-me','-C',scratch,'-m',os.environ.get('OI_CODEX_MODEL','gpt-5.6-sol'),'-c','mcp_servers.oi_replay='+config,'--json','--output-schema',str(base/'schema.json'),'-o',str(base/'answer.json'),'-']
+        cmd = [cli.executable,'exec','--ignore-user-config','--ephemeral','--skip-git-repo-check','--approve-for-me','-C',scratch,'-m',os.environ.get('OI_CODEX_MODEL','gpt-5.6-sol'),'-c','mcp_servers.oi_replay='+config,'--json','--output-schema',str(base/'schema.json'),'-o',str(base/'answer.json'),'-']
         started = time.perf_counter()
         with (base/'events').open('wb') as out:
-            proc = subprocess.run(cmd,input=prompt.encode('utf-8'),cwd=scratch,stdout=out,stderr=subprocess.PIPE,timeout=900,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+            proc = subprocess.run(cmd,input=prompt.encode('utf-8'),cwd=scratch,env=cli.env,stdout=out,stderr=subprocess.PIPE,timeout=900,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
         if proc.returncode:
-            raise RuntimeError('Codex 실행 실패. 계정 로그인, 모델 접근 및 사용량을 확인하세요.')
+            if login_required(proc.stderr):
+                raise RuntimeError('Codex CLI를 찾았지만 로그인 세션이 없습니다.')
+            raise RuntimeError('Codex 실행 실패. 모델 접근 및 사용량을 확인하세요.')
         evidence = audit_calls(base/'events',targets)
         metrics = dict(at=now(), model=os.environ.get('OI_CODEX_MODEL','gpt-5.6-sol'),
                        elapsed_seconds=round(time.perf_counter() - started, 3),

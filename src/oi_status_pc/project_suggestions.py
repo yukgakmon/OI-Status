@@ -3,13 +3,13 @@ import hashlib
 from itertools import islice
 import json
 import os
-import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
 from .core import uid
 from .ai_input_policy import CapturedInputPolicy
+from .codex_cli import resolve_codex
 
 
 def candidates(lib):
@@ -55,8 +55,8 @@ def suggest(lib):
     cached = lib.db.execute("SELECT value FROM pc_setting WHERE key='project_suggestion'").fetchone()
     if cached and json.loads(cached[0])['signature']==signature:
         return json.loads(cached[0])['proposal']
-    exe = shutil.which('codex.exe') or next(Path(os.environ.get('APPDATA','.')).glob('npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/*/bin/codex.exe'),None)
-    if not exe:
+    cli = resolve_codex()
+    if not cli:
         raise RuntimeError('Codex CLI 설치를 확인하세요.')
     properties = {key:{'type':'string'} for key in ('name','criterion','reason')}
     properties['ids']={'type':'array','items':{'type':'string'}}
@@ -68,8 +68,8 @@ def suggest(lib):
     with tempfile.TemporaryDirectory() as folder:
         base=Path(folder)
         (base/'schema.json').write_text(json.dumps(schema),encoding='utf-8')
-        cmd=[str(exe),'exec','--ignore-user-config','--ephemeral','--skip-git-repo-check','--sandbox','read-only','-C',folder,'-m',os.environ.get('OI_CODEX_MODEL','gpt-5.6-sol'),'--output-schema',str(base/'schema.json'),'-o',str(base/'answer.json'),'-']
-        subprocess.run(cmd,input=prompt.encode(),cwd=folder,capture_output=True,check=True,timeout=300,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        cmd=[cli.executable,'exec','--ignore-user-config','--ephemeral','--skip-git-repo-check','--sandbox','read-only','-C',folder,'-m',os.environ.get('OI_CODEX_MODEL','gpt-5.6-sol'),'--output-schema',str(base/'schema.json'),'-o',str(base/'answer.json'),'-']
+        subprocess.run(cmd,input=prompt.encode(),cwd=folder,env=cli.env,capture_output=True,check=True,timeout=300,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
         proposal=json.loads((base/'answer.json').read_text(encoding='utf-8'))
     ids=set(proposal['ids'])
     if ids and (not ids.issubset({r['id'] for r in rows}) or not all(proposal[k].strip() for k in ('name','criterion','reason'))):
@@ -109,8 +109,8 @@ def suggest_links(lib):
     cached=lib.db.execute("SELECT value FROM pc_setting WHERE key='project_link_suggestion'").fetchone()
     if cached and json.loads(cached[0])['signature']==signature:
         return 'Project 연결 후보를 확인하세요.'
-    exe=shutil.which('codex.exe') or next(Path(os.environ.get('APPDATA','.')).glob('npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/*/bin/codex.exe'),None)
-    if not exe:
+    cli=resolve_codex()
+    if not cli:
         raise RuntimeError('Codex CLI 설치를 확인하세요.')
     item={'type':'object','properties':{'record_id':{'type':'string'},'project_id':{'type':'string'},'reason':{'type':'string'}},'required':['record_id','project_id','reason'],'additionalProperties':False}
     schema={'type':'object','properties':{'matches':{'type':'array','items':item}},'required':['matches'],'additionalProperties':False}
@@ -120,8 +120,8 @@ def suggest_links(lib):
     with tempfile.TemporaryDirectory() as folder:
         base=Path(folder)
         (base/'schema.json').write_text(json.dumps(schema),encoding='utf-8')
-        cmd=[str(exe),'exec','--ignore-user-config','--ephemeral','--skip-git-repo-check','--sandbox','read-only','-C',folder,'-m',os.environ.get('OI_CODEX_MODEL','gpt-5.6-sol'),'--output-schema',str(base/'schema.json'),'-o',str(base/'answer.json'),'-']
-        subprocess.run(cmd,input=prompt.encode(),cwd=folder,capture_output=True,check=True,timeout=300,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        cmd=[cli.executable,'exec','--ignore-user-config','--ephemeral','--skip-git-repo-check','--sandbox','read-only','-C',folder,'-m',os.environ.get('OI_CODEX_MODEL','gpt-5.6-sol'),'--output-schema',str(base/'schema.json'),'-o',str(base/'answer.json'),'-']
+        subprocess.run(cmd,input=prompt.encode(),cwd=folder,env=cli.env,capture_output=True,check=True,timeout=300,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
         matches=json.loads((base/'answer.json').read_text(encoding='utf-8'))['matches']
     known={r['id'] for r in rows}
     project_ids={p['id'] for p in projects}

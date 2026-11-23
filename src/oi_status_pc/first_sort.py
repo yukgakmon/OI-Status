@@ -3,7 +3,6 @@
 import json
 import logging
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,6 +15,7 @@ from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
 from .ai_input_policy import CapturedInputPolicy
+from .codex_cli import login_required, resolve_codex
 from .core import now, uid
 
 VISIBLE = {'content_on_demand', 'metadata_only'}
@@ -347,10 +347,7 @@ def save_run(lib, report_path, metrics, result=None):
 def request(lib, batch, data, *, fixed=False, report_path=None, required_ids=()):
     from .codex_drafts import audit_calls, save
 
-    exe = shutil.which('codex.exe') or shutil.which('codex')
-    if not exe:
-        exe = next(Path(os.environ.get('APPDATA', '.')).glob(
-            'npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/*/bin/codex.exe'), None)
+    cli = resolve_codex()
     model = os.environ.get('OI_CODEX_MODEL', 'gpt-5.6-sol')
     instructions = INSTRUCTIONS if fixed else ADAPTIVE_INSTRUCTIONS.format(credits=READ_CREDITS)
     required = set(required_ids)
@@ -378,8 +375,8 @@ def request(lib, batch, data, *, fixed=False, report_path=None, required_ids=())
         save_run(lib, report_path, metrics)
         raise RuntimeError(message)
 
-    if not exe:
-        fail('cli_unavailable', 'Codex CLI 설치와 로그인이 필요합니다.')
+    if not cli:
+        fail('cli_unavailable', 'Codex CLI 실행 파일을 찾지 못했습니다.')
     with tempfile.TemporaryDirectory() as temp:
         base = Path(temp)
         save(base / 'schema.json', SCHEMA if fixed else ADAPTIVE_SCHEMA)
@@ -397,7 +394,7 @@ def request(lib, batch, data, *, fixed=False, report_path=None, required_ids=())
                   + ',env={PYTHONPATH=' + json.dumps(src) + '}'
                   + ',enabled_tools=' + json.dumps(enabled_tools)
                   + ',default_tools_approval_mode="approve"}')
-        cmd = [str(exe), '-a', 'never', 'exec', '--ignore-user-config', '--ephemeral',
+        cmd = [cli.executable, '-a', 'never', 'exec', '--ignore-user-config', '--ephemeral',
                '--skip-git-repo-check', '--sandbox', 'read-only', '-C', temp, '-m', model,
                '-c', 'mcp_servers.oi_replay=' + config, '--json',
                '--output-schema', str(base / 'schema.json'), '-o', str(base / 'answer.json'), '-']
@@ -409,7 +406,7 @@ def request(lib, batch, data, *, fixed=False, report_path=None, required_ids=())
 
         try:
             with events.open('wb') as out:
-                proc = subprocess.run(cmd, input=prompt, cwd=temp, stdout=out, stderr=subprocess.PIPE,
+                proc = subprocess.run(cmd, input=prompt, cwd=temp, env=cli.env, stdout=out, stderr=subprocess.PIPE,
                                       timeout=900, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         except subprocess.TimeoutExpired as exc:
             fail('cli_timeout', '첫 정리 Codex 실행 시간이 초과됐습니다.',
@@ -419,6 +416,9 @@ def request(lib, batch, data, *, fixed=False, report_path=None, required_ids=())
                  diagnostics=diagnose())
         diagnostics = diagnose(proc.stderr)
         if proc.returncode:
+            if login_required(proc.stderr or b''):
+                fail('cli_login_required', 'Codex CLI를 찾았지만 로그인 세션이 없습니다. Codex에서 로그인한 뒤 다시 시도하세요.',
+                     diagnostics=diagnostics, exit_code=proc.returncode)
             fail('cli_failed', f'첫 정리 Codex 실행 실패 (종료 {proc.returncode}, MCP 단계 {diagnostics})',
                  diagnostics=diagnostics, exit_code=proc.returncode)
         calls = []

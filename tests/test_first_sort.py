@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from oi_status_pc import first_sort
+from oi_status_pc.codex_cli import CodexCommand
 from oi_status_pc.codex_drafts import process_pending
 from oi_status_pc.core import Library
 from oi_status_pc.managed_workspace import ManagedWorkspace
@@ -183,7 +184,7 @@ class FirstSortTest(unittest.TestCase):
             stderr = b'MCP handshake failed at private path'
             return subprocess.CompletedProcess(command, 7, stderr=stderr)
 
-        with patch.object(first_sort.shutil, 'which', return_value='codex.exe'), patch.object(
+        with patch.object(first_sort, 'resolve_codex', return_value=CodexCommand('codex.exe', {})), patch.object(
                 first_sort.subprocess, 'run', side_effect=failing_cli):
             with self.assertRaises(RuntimeError):
                 first_sort.request(self.lib, batch, data)
@@ -196,7 +197,7 @@ class FirstSortTest(unittest.TestCase):
         self.assertNotIn('clear.md', raw)
 
         report = self.root / 'timeout.json'
-        with patch.object(first_sort.shutil, 'which', return_value='codex.exe'), patch.object(
+        with patch.object(first_sort, 'resolve_codex', return_value=CodexCommand('codex.exe', {})), patch.object(
                 first_sort.subprocess, 'run', side_effect=subprocess.TimeoutExpired('codex', 900)):
             with self.assertRaises(RuntimeError):
                 first_sort.request(self.lib, batch, data, report_path=report)

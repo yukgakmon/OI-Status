@@ -1,11 +1,11 @@
 """Read-only Codex retrieval with persisted, version-bound results."""
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from .codex_cli import login_required, resolve_codex
 from .core import uid
 from .mcp_server import CapturedLibrary
 
@@ -19,8 +19,8 @@ def save(lib,sid,title,state):
 
 def retrieve(home,history):
     reader=CapturedLibrary(home)
-    exe=shutil.which('codex.exe') or next(Path(os.environ.get('APPDATA','.')).glob('npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/*/bin/codex.exe'),None)
-    if not exe:raise RuntimeError('Codex CLI 설치와 로그인을 확인하세요.')
+    cli=resolve_codex()
+    if not cli:raise RuntimeError('Codex CLI 실행 파일을 찾지 못했습니다.')
     fields={k:{'type':'string'} for k in ('record_id','commit','group','reason')}
     schema={'type':'object','properties':{'answer':{'type':'string'},'results':{'type':'array','items':{'type':'object','properties':fields,'required':list(fields),'additionalProperties':False}}},'required':['answer','results'],'additionalProperties':False}
     from .prompt_text import load_prompt
@@ -34,9 +34,12 @@ def retrieve(home,history):
         base=Path(scratch)
         (base/'schema.json').write_text(json.dumps(schema),encoding='utf-8')
         config='{command='+json.dumps(sys.executable)+',args='+json.dumps(['-m','oi_status_pc.mcp_server','--library',str(home)])+',env={PYTHONPATH='+json.dumps(str(Path(__file__).resolve().parents[1]))+'}}'
-        cmd=[str(exe),'exec','--ignore-user-config','--ephemeral','--skip-git-repo-check','--approve-for-me','-C',scratch,'-m',os.environ.get('OI_CODEX_MODEL','gpt-5.6-sol'),'-c','mcp_servers.oi_replay='+config,'--json','--output-schema',str(base/'schema.json'),'-o',str(base/'answer.json'),'-']
-        proc=subprocess.run(cmd,input=prompt.encode('utf-8'),capture_output=True,timeout=600,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
-        if proc.returncode:raise RuntimeError('Codex 검색 실패: 로그인·모델·사용량을 확인하세요.')
+        cmd=[cli.executable,'exec','--ignore-user-config','--ephemeral','--skip-git-repo-check','--approve-for-me','-C',scratch,'-m',os.environ.get('OI_CODEX_MODEL','gpt-5.6-sol'),'-c','mcp_servers.oi_replay='+config,'--json','--output-schema',str(base/'schema.json'),'-o',str(base/'answer.json'),'-']
+        proc=subprocess.run(cmd,input=prompt.encode('utf-8'),env=cli.env,capture_output=True,timeout=600,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        if proc.returncode:
+            if login_required(proc.stdout + proc.stderr):
+                raise RuntimeError('Codex CLI를 찾았지만 로그인 세션이 없습니다.')
+            raise RuntimeError('Codex 검색 실패. 모델 접근과 사용량을 확인하세요.')
         answer=json.loads((base/'answer.json').read_text(encoding='utf-8'))
         calls=set()
         for line in proc.stdout.decode('utf-8','replace').splitlines():
