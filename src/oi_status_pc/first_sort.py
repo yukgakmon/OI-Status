@@ -488,6 +488,10 @@ def apply_proposals(lib, batch, data, result):
     created = {}
     linked = set()
     with lib.db:
+        initial = lib.db.execute("""
+            SELECT occurred_at FROM pc_para_history_baseline WHERE id=1 AND first_sort_complete=0
+        """).fetchone()
+        initial_at = initial[0] if initial else None
         for rid, index in assignments.items():
             if lib.db.execute("SELECT 1 FROM para_link WHERE record_id=? AND state='confirmed'",
                               (rid,)).fetchone():
@@ -511,10 +515,10 @@ def apply_proposals(lib, batch, data, result):
                     """, (pid, kind, name, reason))
                 created[key] = pid
             saved = lib.db.execute("""
-                INSERT INTO para_link(id,record_id,para_space_id,reason,state,created_by)
-                VALUES (?,?,?,?,'proposed','ai')
+                INSERT INTO para_link(id,record_id,para_space_id,reason,state,created_by,history_initial_at)
+                VALUES (?,?,?,?,'proposed','ai',?)
                 ON CONFLICT(record_id,para_space_id) DO NOTHING
-            """, (uid(), rid, pid, reason))
+            """, (uid(), rid, pid, reason, initial_at))
             if saved.rowcount:
                 linked.add(rid)
                 if topic:
@@ -534,6 +538,9 @@ def process(lib, records, progress=None, request_fn=request):
     batches, remainder = plan(lib, records)
     done = linked = 0
     total = sum(len(batch.entries) + len(batch.local_entries) for batch in batches) + len(remainder)
+    if total:
+        with lib.db:
+            lib.db.execute('INSERT OR IGNORE INTO pc_para_history_baseline(id) VALUES (1)')
     if progress:
         progress(0, total, 'first_para')
     for batch in batches:
@@ -547,6 +554,8 @@ def process(lib, records, progress=None, request_fn=request):
             progress(done, total, 'first_para')
     with lib.db:
         mark_reviewed(lib, remainder)
+        if total:
+            lib.db.execute('UPDATE pc_para_history_baseline SET first_sort_complete=1 WHERE id=1 AND first_sort_complete=0')
     if progress and remainder:
         progress(total, total, 'first_para')
     return f'첫 PARA 연결 {linked}개 제안 · {total}개 검토', True

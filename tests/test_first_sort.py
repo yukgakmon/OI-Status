@@ -97,15 +97,36 @@ class FirstSortTest(unittest.TestCase):
         self.assertFalse(complete)
         self.assertEqual(len(first_sort.waiting(self.lib.db).fetchall()), 1)
         self.assertEqual(self.lib.db.execute('SELECT COUNT(*) FROM para_link').fetchone()[0], 1)
+        initial_at, completed = self.lib.db.execute(
+            'SELECT occurred_at,first_sort_complete FROM pc_para_history_baseline').fetchone()
+        self.assertEqual(completed, 0)
 
         def retry(lib, batch, data):
             self.assertEqual(batch.entries[0].file, 'second.md')
-            return {'groups': []}
+            return {'groups': [proposal('B', folders=[data['folders'][0]['id']])]}
 
         _message, complete = first_sort.process(
             self.lib, first_sort.waiting(self.lib.db).fetchall(), request_fn=retry)
         self.assertTrue(complete)
         self.assertEqual(first_sort.waiting(self.lib.db).fetchall(), [])
+        events = [tuple(row) for row in self.lib.db.execute(
+            'SELECT occurred_at,kind FROM pc_para_link_event ORDER BY id')]
+        self.assertEqual(events, [(initial_at, 'baseline'), (initial_at, 'baseline')])
+        self.assertEqual(self.lib.db.execute(
+            'SELECT first_sort_complete FROM pc_para_history_baseline').fetchone()[0], 1)
+
+        later = self.root / 'later-source'
+        later.mkdir()
+        (later / 'later.md').write_text('New source after onboarding', encoding='utf-8')
+        self.lib.add_source(later, consent=True)
+        self.lib.capture()
+        pending = first_sort.waiting(self.lib.db).fetchall()
+        self.assertEqual(len(pending), 1)
+        _message, complete = first_sort.process(self.lib, pending, request_fn=lambda lib,batch,data:
+            {'groups': [proposal('Later project', folders=[data['folders'][0]['id']])]})
+        self.assertTrue(complete)
+        self.assertEqual(self.lib.db.execute(
+            'SELECT kind FROM pc_para_link_event ORDER BY id DESC LIMIT 1').fetchone()[0], 'added')
 
     def test_conflicting_title_can_be_excluded_and_reassigned_using_verified_content(self):
         from oi_status_pc.mcp_server import CapturedLibrary
