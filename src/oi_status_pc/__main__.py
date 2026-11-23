@@ -47,7 +47,7 @@ class Task(QThread):
                 lib.db.close()
 
 class Window(QMainWindow):
-    def __init__(self,home,login_capture=False,capture_only=False):
+    def __init__(self,home,login_capture=False,capture_only=False,idle=False):
         super().__init__()
         self._closed=False
         self.capture_only=capture_only
@@ -279,9 +279,10 @@ class Window(QMainWindow):
         if first or unfinished:
             self.first_use_resume.setText('첫 자료 수집 계속하기')
         self.first_use_resume.setVisible(first or unfinished or bool(review and review[0]=='review'))
-        QTimer.singleShot(0,self.startup if login_capture or first or unfinished else self.resume_pending)
-        if review and review[0]=='review' and not (login_capture or first):
-            QTimer.singleShot(100,self.show_first_use)
+        if not idle:
+            QTimer.singleShot(0,self.startup if login_capture or first or unfinished else self.resume_pending)
+            if review and review[0]=='review' and not (login_capture or first):
+                QTimer.singleShot(100,self.show_first_use)
 
     def resume_first_use(self):
         if self._closed:
@@ -1641,7 +1642,8 @@ def main():
           sys.argv.index('--home')+1 < len(sys.argv) else setup_library(fresh_test='--fresh-test' in sys.argv))
     if not home:return
     window=Window(home,login_capture='--login-capture' in sys.argv,
-                  capture_only='--capture-only' in sys.argv)
+                  capture_only='--capture-only' in sys.argv,
+                  idle='--idle' in sys.argv)
     window.show();sys.exit(app.exec())
 
 if __name__=='__main__':main()

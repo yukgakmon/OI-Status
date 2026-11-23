@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from PySide6.QtCore import QTimer
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from oi_status_pc.__main__ import Window
@@ -16,6 +17,31 @@ from oi_status_pc.core import Library
 
 
 class CaptureOnlyModeTests(unittest.TestCase):
+    def test_idle_does_not_schedule_collection_or_review(self):
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory(prefix='oi_idle_') as temp:
+            home = Path(temp) / 'library'
+            lib = Library(home)
+            with lib.db:
+                lib.db.execute("INSERT INTO pc_setting VALUES ('first_use_stage','review')")
+                lib.db.execute("INSERT INTO pc_setting VALUES ('codex_auto_consent','yes')")
+            lib.db.close()
+
+            with (patch.object(Window,'startup') as startup,
+                  patch.object(Window,'resume_pending') as resume,
+                  patch.object(Window,'show_first_use') as review):
+                window = Window(home, idle=True)
+                try:
+                    QTest.qWait(150)
+                    startup.assert_not_called()
+                    resume.assert_not_called()
+                    review.assert_not_called()
+                    self.assertEqual(window.lib.db.execute(
+                        "SELECT value FROM pc_setting WHERE key='codex_auto_consent'").fetchone()[0],
+                        'yes')
+                finally:
+                    window.close()
+
     def test_full_startup_collection_does_not_call_ai(self):
         app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory(prefix='oi_capture_only_') as temp:
