@@ -1,12 +1,14 @@
 """Interactive Library graph. Layout anchors never imply a stored relationship."""
 from .document_view import DocumentView
 from collections import defaultdict
-from math import ceil, sqrt
+from math import cos, log2, sin, sqrt
 from pathlib import Path
+from zlib import crc32
 
 from .para_browser import KINDS, ParaBrowser
+from .para_layout import ParaLayout, screen_point, setting_key
 from PySide6.QtCore import Qt, QTimer, QUrl
-from PySide6.QtGui import QColor, QFont, QPen, QPainter, QDesktopServices, QPixmap
+from PySide6.QtGui import QColor, QFont, QPen, QPainter, QPainterPath, QDesktopServices, QPixmap
 from PySide6.QtWidgets import (QApplication, QWidget, QHBoxLayout, QVBoxLayout, QLabel, QPushButton,
     QGraphicsScene, QGraphicsView, QGraphicsItem, QListWidget,
     QListWidgetItem, QSplitter, QMessageBox,QDialog,QTextBrowser,QInputDialog,QMenu,
@@ -14,9 +16,12 @@ from PySide6.QtWidgets import (QApplication, QWidget, QHBoxLayout, QVBoxLayout, 
 
 
 PAGE_SIZE = 100
-GRAPH_SPACES = 12
+GRAPH_SPACES = 18
 GRAPH_TOPICS = 24
 GRAPH_FILES = 24
+OVERVIEW_TOPICS = 8
+KIND_POSITIONS = {'Project':(0,0),'Area':(1450,-160),'Recource':(-1450,160),'Archive':(0,1280)}
+GOLDEN_ANGLE = 2.3999632297
 
 
 class Canvas(QGraphicsView):
@@ -56,6 +61,7 @@ class Canvas(QGraphicsView):
         factor=1.2 if event.angleDelta().y()>0 else 1/1.2
         if .035 < self.transform().m11()*factor < 5:
             self.scale(factor,factor)
+            self.zoom_graph(self.mapToScene(event.position().toPoint()))
             self.hover_node(self.node_at(event))
         event.accept()
 
@@ -65,7 +71,10 @@ class ParaGraph(QWidget):
         super().__init__(parent)
         self.lib=lib
         self.browser=ParaBrowser(lib.db)
+        self.catalog=None
+        self.positions_store=ParaLayout(lib.db)
         self.scope=None
+        self.zoom_scope=None
         self.selected_key=None
         self.setFont(QFont('Malgun Gothic',10))
         self.setStyleSheet("QLabel {color:#3d394b} QListWidget {background:#f8f7fb;border:1px solid #dedbe6} QPushButton {padding:5px 10px}")
@@ -107,6 +116,7 @@ class ParaGraph(QWidget):
         self.view.setMouseTracking(True)
         self.view.hover_node=self.reveal
         self.view.activate_node=self.activate_node
+        self.view.zoom_graph=self.zoom_graph
         self.view.node_menu=self.node_menu
         self.view.setRenderHint(QPainter.RenderHint.Antialiasing)
         self.view.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
@@ -124,13 +134,16 @@ class ParaGraph(QWidget):
         self.local.clicked.connect(self.show_tree)
         box.addWidget(self.local)
         self.links=QListWidget()
-        self.links.itemClicked.connect(lambda item:self.select(item.data(256),True))
+        self.links.itemClicked.connect(self.activate_link)
         box.addWidget(self.links)
         self.open_file=QPushButton('원본 파일 열기')
         self.open_file.clicked.connect(self.open_original)
         box.addWidget(self.open_file)
         split.addWidget(side)
         split.setSizes([850,260])
+        hint=QLabel('휠로 확대해 기록 보기   ·   주황색 점에서 공유 자료 확인')
+        hint.setStyleSheet('color:#6a6478')
+        layout.addWidget(hint)
         self.tree=QTreeWidget()
         self.tree.setColumnCount(3)
         self.tree.setHeaderLabels(['프로젝트 및 파일','기록 수','수집한 폴더'])
@@ -146,6 +159,8 @@ class ParaGraph(QWidget):
 
     def reload(self):
         self.browser.context=None
+        self.catalog=None
+        self.positions_store=ParaLayout(self.lib.db)
         self.tree.clear()
         for kind in KINDS:
             self.tree_row(self.tree,('kind',kind),self.kind_name(kind),branch=True)
@@ -157,7 +172,7 @@ class ParaGraph(QWidget):
         if self.stack.currentWidget()==self.tree:
             self.sync_tree()
         else:
-            self.render_graph()
+            self.render_graph(keep_view=True)
         self.update_location()
 
     @staticmethod
@@ -211,117 +226,278 @@ class ParaGraph(QWidget):
 
     def show_tree(self):
         if self.stack.currentWidget()==self.tree:return
+        if self.zoom_scope and self.zoom_scope[0]!='shared' and self.selected_key in self.zoom_nodes:
+            self.scope=self.zoom_scope
         self.stack.setCurrentWidget(self.tree)
         self.sync_tree()
         self.update_location()
 
-    def render_graph(self):
-        names={}
-        colors={}
-        neighbors=defaultdict(dict)
-        edges={}
-        groups=[]
-        overflow=False
-
-        def add(key,title,color,parent=None,reason='',proposed=False):
-            names[key]=title
-            colors[key]=color
-            if parent is not None:
-                edges[parent,key]=proposed
-                neighbors[parent][key]=neighbors[key][parent]=('제안 · ' if proposed else '')+reason
-
-        scope=self.scope
-        if scope is None or scope[0]=='kind':
-            kinds=[scope[1]] if scope else KINDS
-            for kind in kinds:
-                key=('kind',kind)
-                add(key,self.kind_name(kind),KINDS[kind])
-                rows=self.browser.spaces(kind,GRAPH_SPACES+1)
-                overflow |= len(rows)>GRAPH_SPACES
-                children=[]
-                for row in rows[:GRAPH_SPACES]:
-                    child=('space',row['id'])
-                    add(child,f"{row['name']} · {row['total']:,}",KINDS[kind],key,'PARA 소속')
-                    children.append(child)
-                groups.append((key,children))
-            if scope is None and (pending:=self.browser.pending_count()):
-                key=('pending',)
-                add(key,f'연결 대기 · {pending:,}','#c5a389')
-                groups.append((key,[]))
-        else:
-            add(scope,self.scope_name(scope),'#88b6a6')
-            children=[]
-            if scope[0]=='space':
-                rows=self.browser.topics(scope[1],GRAPH_TOPICS+1)
-                overflow |= len(rows)>GRAPH_TOPICS
-                for row in rows[:GRAPH_TOPICS]:
-                    key=('topic',scope[1],row['name'])
-                    add(key,f"{row['name']} · {row['total']:,}",'#88b6a6',scope,'소프로젝트')
-                    children.append(key)
-            visible_files=0
-            for row in self.browser.records(scope):
-                if not self.browser.graph_visible(row):
-                    overflow=True
-                    continue
-                if visible_files==GRAPH_FILES:
-                    overflow=True
-                    break
-                key=('record',row['id'])
-                add(key,row['title'],'#b0adb9',scope,row['reason'],row['state']=='proposed')
-                children.append(key)
-                visible_files+=1
-            groups.append((scope,children))
-            for a,b,reason,state in self.browser.visible_relations(
-                    [key[1] for key in children if key[0]=='record']):
-                left,right=('record',a),('record',b)
-                edges[left,right]=state=='proposed'
-                neighbors[left][right]=neighbors[right][left]=reason or '관련 기록'
-
-        self.names,self.neighbors=names,neighbors
-        positions={}
-        for group_index,(root,children) in enumerate(groups):
-            columns=min(4,max(1,ceil(sqrt(len(children)))))
-            left=group_index%2*900 if scope is None else 0
-            top=group_index//2*340 if scope is None else 0
-            positions[root]=(left+(columns-1)*105,top)
-            for index,child in enumerate(children):
-                positions[child]=(left+index%columns*210,top+80+index//columns*70)
-
+    def render_graph(self,keep_view=False):
+        same_scope=keep_view and getattr(self,'rendered_scope',False)==self.scope
+        previous_zoom=self.zoom_scope if same_scope else None
+        if same_scope:
+            previous_transform=self.view.transform()
+            previous_center=self.view.mapToScene(self.view.viewport().rect().center())
+            previous_fit=self.fit_scale
+        self.rendered_scope=self.scope
+        if self.catalog is None:
+            self.catalog=self.browser.graph_catalog()
+        self.names={}
+        self.neighbors=defaultdict(dict)
+        self.nodes={}
+        self.lines={}
+        self.halos={}
+        self.shared={}
+        self.zoom_scope=None
+        self.zoom_nodes=set()
+        self.label_state=None
+        self.fit_scale=1.
         old_scene=self.scene
         self.scene=QGraphicsScene(self)
         self.view.setScene(self.scene)
         self.scene.selectionChanged.connect(self.selection_changed)
         old_scene.deleteLater()
-        self.nodes={}
-        self.lines={}
-        self.label_state=None
-        for (a,b),proposed in edges.items():
-            pen=QPen(QColor('#777484'),1.25)
-            if proposed:pen.setStyle(Qt.PenStyle.DashLine)
-            self.lines[a,b]=self.scene.addLine(*positions[a],*positions[b],pen)
-        for key,title in names.items():
-            radius=14 if key[0]!='record' else 7
-            dot=self.scene.addEllipse(-radius,-radius,2*radius,2*radius,QPen(Qt.PenStyle.NoPen),QColor(colors[key]))
-            dot.setPos(*positions[key]);dot.setZValue(1);dot.setToolTip(title)
-            dot.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable)
-            dot.setData(0,key);self.nodes[key]=dot
-            caption=self.scene.addSimpleText(title if len(title)<=23 else title[:22]+'…')
-            caption.setFont(QFont('Malgun Gothic',11))
-            caption.setBrush(QColor('#e1dee9'));caption.setParentItem(dot)
-            caption.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        scope=self.scope
+        if not scope or scope[0]=='kind':
+            overflow=self.overview(scope)
+        else:
+            count=self.catalog.counts[scope[1]] if scope[0]=='space' else 0
+            self.dot(scope,self.scope_name(scope),(0,0),'#88b6a6',14,count)
+            overflow=False
+            if scope[0]=='space':
+                overflow=self.add_topics(scope,(0,0),GRAPH_TOPICS)
+            overflow=self.add_records(scope) or overflow
+
         self.local.setText('트리에서 전체 항목 보기' if overflow else '이 위치를 트리에서 보기')
-        self.selected_key=self.selected_key if self.selected_key in names else scope
+        self.selected_key=self.selected_key if self.selected_key in self.names else scope
         self.describe(self.selected_key)
+        self.reveal(self.selected_key)
+        if same_scope:
+            self.view.setSceneRect(self.scene.itemsBoundingRect().adjusted(-42,-42,42,42))
+            self.view.setTransform(previous_transform)
+            self.view.centerOn(previous_center)
+            self.fit_scale=previous_fit
+            if previous_zoom in self.nodes:self.zoom_graph(self.nodes[previous_zoom].pos())
+            self.reveal(self.selected_key)
+        else:
+            self.fit()
+            QTimer.singleShot(0,self.finish_layout)
+
+    def overview(self,scope):
+        kinds=[scope[1]] if scope else KINDS
+        related=self.catalog.neighbors()
+        projects=set()
+        overflow=False
+        for kind in kinds:
+            rows=self.browser.graph_spaces(kind)
+            if not rows and not scope and kind!='Project':
+                continue
+            overflow |= len(rows)>GRAPH_SPACES
+            origin=KIND_POSITIONS[kind]
+            root=('kind',kind)
+            self.dot(root,self.kind_name(kind),origin,KINDS[kind],16)
+            shown=sorted(rows,key=lambda row:self.positions_store.order(('space',row['id'])))[:GRAPH_SPACES]
+            cells=self.positions_store.place(
+                'kind:'+kind,(('space',row['id']) for row in shown),related)
+            for row in shown:
+                pid=row['id']
+                project=('space',pid)
+                dx,dy=screen_point(cells[project],340)
+                center=origin[0]+dx,origin[1]+dy
+                projects.add(pid)
+                count=self.catalog.counts[pid]
+                self.dot(project,row['name'],center,KINDS[kind],11+min(14,2*log2(count+1)),count)
+                self.line(root,project,'PARA 소속',subtle=True)
+                overflow=self.add_topics(project,center,OVERVIEW_TOPICS,summary=True) or overflow
+        self.add_shared_links(projects)
+        if scope is None and (pending:=self.browser.pending_count()):
+            self.dot(('pending',),'연결 대기',(0,-88),'#a59da9',9,pending)
+        return overflow
+
+    def add_topics(self,project,center,limit,summary=False):
+        pid=project[1]
+        topics=sorted(self.catalog.topics.get(pid,{}).items(),key=lambda row:(
+            self.positions_store.order(('topic',pid,row[0])),-row[1],row[0]))
+        shown=topics[:limit]
+        keys=[('topic',pid,name) for name,_ in shown]
+        pairs=self.catalog.topic_pairs.get(pid,{})
+        related=defaultdict(dict)
+        for (left,right),weight in pairs.items():
+            related['topic',pid,left]['topic',pid,right]=weight
+            related['topic',pid,right]['topic',pid,left]=weight
+        cells=self.positions_store.place('topics:'+pid,keys,related)
+        color=KINDS.get(self.browser.kind(pid),'#88b6a6')
+        rotation=(crc32(pid.encode())%360)*0.01745329252
+        for key,(name,count) in zip(keys,shown):
+            dx,dy=screen_point(cells[key],88)
+            point=(center[0]+dx*cos(rotation)-dy*sin(rotation),
+                   center[1]+dx*sin(rotation)+dy*cos(rotation))
+            self.dot(key,name,point,'#88b6a6',6+min(6,log2(count+1)),count)
+            self.line(project,key,'소프로젝트',subtle=summary)
+            self.halo(key,point,count,'#88b6a6',24)
+        adjacent=defaultdict(int)
+        for left,right in sorted(pairs,key=lambda pair:(-pairs[pair],pair)):
+            a,b=('topic',pid,left),('topic',pid,right)
+            if a in cells and b in cells and max(adjacent[a],adjacent[b])<2:
+                self.add_bridge(('shared',pid,left,right),a,b,self.catalog.topic_evidence[pid,left,right])
+                adjacent[a]+=1
+                adjacent[b]+=1
+        if summary:
+            remainder=self.catalog.direct[pid]+sum(count for _,count in topics[limit:])
+            self.halo(project,center,remainder,color,34)
+        return len(topics)>limit
+
+    def add_shared_links(self,projects):
+        pairs=sorted(self.catalog.pairs,key=lambda pair:(-self.catalog.pairs[pair],pair))
+        shown=defaultdict(int)
+        for left,right in pairs:
+            if left not in projects or right not in projects or max(shown[left],shown[right])>=4:
+                continue
+            self.add_bridge(('shared',left,right),('space',left),('space',right),
+                            self.catalog.evidence[left,right])
+            for pid in (left,right):
+                shown[pid]+=1
+
+    def add_bridge(self,key,left,right,evidence):
+        self.shared[key]=evidence
+        center=(self.nodes[left].pos()+self.nodes[right].pos())/2
+        self.dot(key,'공유 기록과 연결',(center.x(),center.y()),'#efbd83',5)
+        for endpoint in (left,right):
+            self.line(endpoint,key,'공유 기록과 연결',color='#d6ac82')
+
+    def halo(self,key,point,count,color,radius):
+        if not count:return
+        size=min(32,count,round(4*log2(count+1)))
+        radius+=min(34,2.3*log2(count+1))
+        path=QPainterPath()
+        for index in range(size):
+            angle=index*GOLDEN_ANGLE
+            distance=radius+sqrt(index+1)*5
+            path.addEllipse(point[0]+cos(angle)*distance,point[1]+sin(angle)*distance,4.,4.)
+        brush=QColor(color)
+        brush.setAlpha(140)
+        halo=self.scene.addPath(path,QPen(Qt.PenStyle.NoPen),brush)
+        halo.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        halo.setZValue(-2)
+        self.halos[key]=halo
+
+    def dot(self,key,title,point,color,radius,count=None):
+        self.names[key]=title if count is None else f'{title} · {count:,}개'
+        dot=self.scene.addEllipse(-radius,-radius,2*radius,2*radius,QPen(Qt.PenStyle.NoPen),QColor(color))
+        dot.setPos(*point)
+        dot.setZValue(1)
+        dot.setToolTip(self.names[key])
+        dot.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable)
+        dot.setData(0,key)
+        self.nodes[key]=dot
+        caption=self.scene.addSimpleText(title if len(title)<=25 else title[:24]+'…')
+        font=QFont('Malgun Gothic',13 if key[0] in ('kind','space') else 10)
+        caption.setFont(font)
+        caption.setBrush(QColor('#ece9f4'))
+        caption.setParentItem(dot)
+        caption.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+
+    def line(self,a,b,reason,proposed=False,subtle=False,color='#777484'):
+        if (a,b) in self.lines or (b,a) in self.lines:return
+        self.neighbors[a][b]=self.neighbors[b][a]=('제안 · ' if proposed else '')+reason
+        pen=QPen(QColor(color),1 if subtle else 1.4)
+        if proposed:pen.setStyle(Qt.PenStyle.DashLine)
+        start,end=self.nodes[a].pos(),self.nodes[b].pos()
+        line=self.scene.addLine(start.x(),start.y(),end.x(),end.y(),pen)
+        line.setZValue(-1)
+        line.setData(1,color)
+        self.lines[a,b]=line
+
+    def add_records(self,scope,zoom=False):
+        parent=self.nodes[scope].pos()
+        record_keys=[]
+        overflow=False
+        slot=0
+        obstacles=[(point.x(),point.y()) for key,node in self.nodes.items()
+                   if key!=scope and ((point:=node.pos())-parent).manhattanLength()<250]
+        for row in self.browser.records(scope):
+            visible=(self.browser.graph_visible(row) if scope[0]=='pending'
+                     else row['id'] in self.catalog.visible_ids)
+            if not visible:
+                overflow=True
+                continue
+            if len(record_keys)>=GRAPH_FILES:
+                overflow=True
+                break
+            while True:
+                angle=slot*GOLDEN_ANGLE
+                distance=20+sqrt(slot+1)*22
+                slot+=1
+                x,y=parent.x()+cos(angle)*distance,parent.y()+sin(angle)*distance
+                if all((x-dx)**2+(y-dy)**2>26**2 for dx,dy in obstacles):
+                    break
+            key=('record',row['id'])
+            self.dot(key,row['title'],(x,y),'#b0adb9',5.5)
+            self.line(scope,key,row['reason'],row['state']=='proposed')
+            record_keys.append(key)
+        for a,b,reason,state in self.browser.visible_relations([key[1] for key in record_keys]):
+            self.line(('record',a),('record',b),reason or '관련 기록',state=='proposed')
+        if zoom:
+            self.zoom_nodes.update(record_keys)
+            if scope in self.halos:self.halos[scope].hide()
+        return overflow
+
+    def add_shared_records(self,scope):
+        parent=self.nodes[scope].pos()
+        for index,(record_id,title) in enumerate(self.browser.titles(self.shared[scope]).items()):
+            key=('record',record_id)
+            angle=index*GOLDEN_ANGLE
+            radius=22+sqrt(index+1)*12
+            self.dot(key,title,(parent.x()+cos(angle)*radius,parent.y()+sin(angle)*radius),
+                     '#efbd83',5.5)
+            self.line(scope,key,'연결 근거',color='#d6ac82')
+            self.zoom_nodes.add(key)
+
+    def finish_layout(self):
         self.fit()
         self.reveal(self.selected_key)
-        QTimer.singleShot(0,self.fit)
 
     def fit(self):
-        rect=self.scene.itemsBoundingRect().adjusted(-35,-35,35,35)
+        rect=self.scene.itemsBoundingRect().adjusted(-42,-42,42,42)
         self.view.setSceneRect(rect)
         self.view.fitInView(rect,Qt.AspectRatioMode.KeepAspectRatio)
         scale=self.view.transform().m11()
         if scale>1.5:self.view.scale(1.5/scale,1.5/scale)
+        self.fit_scale=self.view.transform().m11()
+
+    def zoom_graph(self,point):
+        scope=None
+        scale=self.view.transform().m11()
+        if scale>=max(.85,self.fit_scale*1.4):
+            point_distance=lambda key: (self.nodes[key].pos()-point).manhattanLength()
+            candidates=[key for key in (*self.halos,*self.shared) if key!=self.scope]
+            nearest=min(candidates,key=point_distance,default=None)
+            if nearest and point_distance(nearest)*scale<=180:
+                scope=nearest
+        if scope==self.zoom_scope:return
+        if self.zoom_scope in self.halos:self.halos[self.zoom_scope].show()
+        self.scene.blockSignals(True)
+        for pair in list(self.lines):
+            if self.zoom_nodes.intersection(pair):
+                self.scene.removeItem(self.lines.pop(pair))
+                a,b=pair
+                self.neighbors[a].pop(b,None)
+                self.neighbors[b].pop(a,None)
+        for key in self.zoom_nodes:
+            self.scene.removeItem(self.nodes.pop(key))
+            self.names.pop(key)
+            self.neighbors.pop(key,None)
+        self.scene.blockSignals(False)
+        if self.selected_key in self.zoom_nodes:self.selected_key=self.scope
+        self.zoom_nodes.clear()
+        self.zoom_scope=scope
+        if scope:
+            if scope[0]=='shared':self.add_shared_records(scope)
+            else:self.add_records(scope,zoom=True)
+            self.view.setSceneRect(self.view.sceneRect().united(
+                self.scene.itemsBoundingRect().adjusted(-35,-35,35,35)))
+        self.label_state=None
+        self.describe(self.selected_key)
 
     def selection_changed(self):
         items=self.scene.selectedItems()
@@ -338,6 +514,9 @@ class ParaGraph(QWidget):
         if not key:return
         for other,reason in self.neighbors[key].items():
             self.link_row(other,self.names[other],reason)
+        if key in self.shared:
+            for rid,title in self.browser.titles(self.shared[key]).items():
+                self.link_row(('record',rid),title,'연결 근거 열기')
         if key[0]=='record':
             for row in self.browser.record_scopes(key[1]):
                 destination=('topic',row['id'],row['topic']) if row['topic'] else ('space',row['id'])
@@ -350,8 +529,18 @@ class ParaGraph(QWidget):
         row.setData(256,key)
         self.links.addItem(row)
 
+    def activate_link(self,item):
+        key=tuple(item.data(256))
+        if key[0]=='record' and self.selected_key in self.shared:
+            self.preview_record(key)
+        else:
+            self.select(key,True)
+
     def select(self,key,center=False):
         key=tuple(key)
+        if key[0]=='shared':
+            if key in self.nodes:self.nodes[key].setSelected(True)
+            return
         if key[0]!='record':
             self.open_scope(key)
             return
@@ -370,7 +559,7 @@ class ParaGraph(QWidget):
     def activate_node(self,key):
         if key[0]=='record':
             self.preview_record(key)
-        elif key!=self.scope:
+        elif key[0]!='shared' and key!=self.scope:
             self.open_scope(key)
 
     def tree_row(self,parent,key,title,count=None,branch=False):
@@ -475,11 +664,12 @@ class ParaGraph(QWidget):
         self.label_state=state
         candidates=[]
         occupied=[]
+        overview=not self.scope or self.scope[0]=='kind'
         for key,item in self.nodes.items():
             item.setOpacity(1 if not k or key in branch else .42)
             item.childItems()[0].hide()
             occupied.append(item.sceneBoundingRect())
-            if key[0]!='record' or key in branch:
+            if key[0] in ('kind','space','pending') or key in branch or key[0]=='topic' and not overview:
                 candidates.append(key)
         gap=max(3,3/self.view.transform().m11())
         for key in sorted(candidates,key=lambda key:(key!=k,key not in branch,key[0]!='space')):
@@ -498,7 +688,7 @@ class ParaGraph(QWidget):
         for pair,line in self.lines.items():
             active=k in pair
             pen=line.pen()
-            pen.setColor(QColor('#c3b1ff' if active else '#777484'))
+            pen.setColor(QColor('#ece0fa' if active else line.data(1)))
             pen.setWidthF(2.2 if active else 1.25)
             line.setPen(pen)
             line.setOpacity(1 if active else .48 if k else .75)
@@ -643,6 +833,8 @@ class ParaGraph(QWidget):
                 WHERE l.para_space_id=? AND l.state IN ('confirmed','proposed') AND COALESCE(o.name,t.name)=?
                 ON CONFLICT(project_id,record_id) DO UPDATE SET name=excluded.name""",
                 (name,project_id,old_name))
+            self.lib.db.execute('UPDATE pc_setting SET key=? WHERE key=?',
+                                (setting_key(('topic',project_id,name)),setting_key(key)))
         self.scope=self.selected_key=('topic',project_id,name)
         self.reload()
 
