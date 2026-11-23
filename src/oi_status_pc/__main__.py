@@ -379,6 +379,7 @@ class Window(QMainWindow):
             selected=projects.currentItem()
             dialog.close()
             self.navigation.setCurrentIndex(2)
+            self.graph.show_graph()
             if selected:
                 self.graph.select(('space',selected.data(0,Qt.ItemDataRole.UserRole)),True)
         graph.clicked.connect(open_review_graph)

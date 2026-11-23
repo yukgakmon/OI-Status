@@ -1,15 +1,22 @@
 """Interactive Library graph. Layout anchors never imply a stored relationship."""
 from .document_view import DocumentView
 from collections import defaultdict
-from functools import lru_cache
-from math import cos, sin, tau, ceil, sqrt
+from math import ceil, sqrt
 from pathlib import Path
 
+from .para_browser import KINDS, ParaBrowser
 from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QFont, QPen, QPainter, QDesktopServices, QPixmap
-from PySide6.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QLabel, QPushButton,
-    QGraphicsScene, QGraphicsView, QGraphicsEllipseItem, QGraphicsItem, QListWidget,
-    QListWidgetItem, QSplitter, QMessageBox,QDialog,QTextBrowser,QInputDialog,QMenu)
+from PySide6.QtWidgets import (QApplication, QWidget, QHBoxLayout, QVBoxLayout, QLabel, QPushButton,
+    QGraphicsScene, QGraphicsView, QGraphicsItem, QListWidget,
+    QListWidgetItem, QSplitter, QMessageBox,QDialog,QTextBrowser,QInputDialog,QMenu,
+    QStackedWidget, QTreeWidget, QTreeWidgetItem)
+
+
+PAGE_SIZE = 100
+GRAPH_SPACES = 12
+GRAPH_TOPICS = 24
+GRAPH_FILES = 24
 
 
 class Canvas(QGraphicsView):
@@ -24,11 +31,18 @@ class Canvas(QGraphicsView):
         if not event.buttons():self.hover_node(key)
         super().mouseMoveEvent(event)
 
+    def mousePressEvent(self,event):
+        self.press_position=event.position().toPoint()
+        self.press_node=self.node_at(event)
+        super().mousePressEvent(event)
+
     def mouseReleaseEvent(self,event):
         key=self.node_at(event)
         super().mouseReleaseEvent(event)
-        if key and key[0]=='record' and event.button()==Qt.MouseButton.LeftButton:
-            self.preview_record(key)
+        if (key and key==self.press_node and event.button()==Qt.MouseButton.LeftButton
+                and (event.position().toPoint()-self.press_position).manhattanLength()
+                < QApplication.startDragDistance()):
+            self.activate_node(key)
 
     def contextMenuEvent(self,event):
         key=self.node_at(event)
@@ -50,13 +64,21 @@ class ParaGraph(QWidget):
     def __init__(self,lib,parent):
         super().__init__(parent)
         self.lib=lib
+        self.browser=ParaBrowser(lib.db)
+        self.scope=None
         self.selected_key=None
         self.setFont(QFont('Malgun Gothic',10))
         self.setStyleSheet("QLabel {color:#3d394b} QListWidget {background:#f8f7fb;border:1px solid #dedbe6} QPushButton {padding:5px 10px}")
         layout=QVBoxLayout(self)
         bar=QHBoxLayout()
         layout.addLayout(bar)
-        bar.addWidget(QLabel('Library   /   PARA 그래프'))
+        bar.addWidget(QLabel('Library   /   PARA'))
+        graph_button=QPushButton('그래프')
+        graph_button.clicked.connect(self.show_graph)
+        bar.addWidget(graph_button)
+        tree_button=QPushButton('프로젝트 트리')
+        tree_button.clicked.connect(self.show_tree)
+        bar.addWidget(tree_button)
         bar.addStretch()
         create=QPushButton('＋ 프로젝트')
         create.clicked.connect(self.create_project)
@@ -67,16 +89,24 @@ class ParaGraph(QWidget):
         self.rename_button=QPushButton('공간 이름 변경')
         self.rename_button.clicked.connect(self.rename_project)
         bar.addWidget(self.rename_button)
+        self.up=QPushButton('상위로')
+        self.up.clicked.connect(self.go_up)
+        bar.addWidget(self.up)
         reset=QPushButton('전체 보기')
         reset.clicked.connect(self.reset)
         bar.addWidget(reset)
+        self.location=QLabel()
+        self.location.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(self.location)
+        self.stack=QStackedWidget()
+        layout.addWidget(self.stack,1)
         split=QSplitter()
-        layout.addWidget(split,1)
+        self.stack.addWidget(split)
         self.scene=QGraphicsScene(self)
         self.view=Canvas(self.scene)
         self.view.setMouseTracking(True)
         self.view.hover_node=self.reveal
-        self.view.preview_record=self.preview_record
+        self.view.activate_node=self.activate_node
         self.view.node_menu=self.node_menu
         self.view.setRenderHint(QPainter.RenderHint.Antialiasing)
         self.view.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
@@ -90,8 +120,8 @@ class ParaGraph(QWidget):
         self.heading.setWordWrap(True)
         self.heading.setStyleSheet('font-size:17px;font-weight:bold;padding:8px')
         box.addWidget(self.heading)
-        self.local=QPushButton('이 노드 주변만 보기')
-        self.local.clicked.connect(self.focus_local)
+        self.local=QPushButton('이 위치를 트리에서 보기')
+        self.local.clicked.connect(self.show_tree)
         box.addWidget(self.local)
         self.links=QListWidget()
         self.links.itemClicked.connect(lambda item:self.select(item.data(256),True))
@@ -101,188 +131,356 @@ class ParaGraph(QWidget):
         box.addWidget(self.open_file)
         split.addWidget(side)
         split.setSizes([850,260])
-        layout.addWidget(QLabel('프로젝트에 마우스를 올려 소주제 보기   ·   파일 클릭으로 원본 보기   ·   휠 확대·축소'))
+        self.tree=QTreeWidget()
+        self.tree.setColumnCount(3)
+        self.tree.setHeaderLabels(['프로젝트 및 파일','기록 수','수집한 폴더'])
+        self.tree.setColumnWidth(0,450)
+        self.tree.setUniformRowHeights(True)
+        self.tree.itemExpanded.connect(self.populate_tree)
+        self.tree.itemActivated.connect(self.activate_tree_item)
+        self.tree.currentItemChanged.connect(self.tree_selection)
+        self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self.tree_menu)
+        self.stack.addWidget(self.tree)
         self.scene.selectionChanged.connect(self.selection_changed)
 
     def reload(self):
-        previous=self.selected_key
+        self.browser.context=None
+        self.tree.clear()
+        for kind in KINDS:
+            self.tree_row(self.tree,('kind',kind),self.kind_name(kind),branch=True)
+        pending=self.browser.pending_count()
+        if pending:
+            self.tree_row(self.tree,('pending',),'연결 대기',pending,branch=True)
+        if self.scope and self.scope[0] in ('space','topic') and not self.browser.kind(self.scope[1]):
+            self.scope=None
+        if self.stack.currentWidget()==self.tree:
+            self.sync_tree()
+        else:
+            self.render_graph()
+        self.update_location()
+
+    @staticmethod
+    def kind_name(kind):
+        return 'Resource' if kind=='Recource' else kind
+
+    def space_name(self,space_id):
+        row=self.lib.db.execute('SELECT name FROM para_space WHERE id=?',(space_id,)).fetchone()
+        return row[0] if row else ''
+
+    def trail(self,scope):
+        if scope is None:return []
+        if scope[0] in ('kind','pending'):return [scope]
+        kind=self.browser.kind(scope[1])
+        return [('kind',kind),('space',scope[1])] + ([scope] if scope[0]=='topic' else [])
+
+    def scope_name(self,key):
+        if key[0]=='kind':return self.kind_name(key[1])
+        if key[0]=='space':return self.space_name(key[1])
+        if key[0]=='topic':return key[2]
+        return '연결 대기'
+
+    def update_location(self):
+        self.location.setText('PARA' + ''.join('  /  '+self.scope_name(k) for k in self.trail(self.scope)))
+        self.up.setEnabled(self.scope is not None)
+        kind=self.browser.kind(self.selected_key[1]) if self.selected_key and self.selected_key[0]=='space' else None
+        self.topic_button.setEnabled(kind=='Project')
+        self.rename_button.setEnabled(kind in ('Project','Area'))
+
+    def reset(self):
+        if self.stack.currentWidget()==self.tree:self.tree.collapseAll()
+        self.open_scope(None)
+
+    def go_up(self):
+        trail=self.trail(self.scope)
+        self.open_scope(trail[-2] if len(trail)>1 else None)
+
+    def open_scope(self,key):
+        self.scope=self.selected_key=key
+        if self.stack.currentWidget()==self.tree:
+            self.sync_tree()
+        else:
+            self.render_graph()
+        self.update_location()
+
+    def show_graph(self):
+        if self.stack.currentWidget()!=self.tree:return
+        self.stack.setCurrentIndex(0)
+        self.render_graph()
+        self.update_location()
+
+    def show_tree(self):
+        if self.stack.currentWidget()==self.tree:return
+        self.stack.setCurrentWidget(self.tree)
+        self.sync_tree()
+        self.update_location()
+
+    def render_graph(self):
         names={}
         colors={}
+        neighbors=defaultdict(dict)
         edges={}
-        children=defaultdict(list)
-        def node(key,title,color):
+        groups=[]
+        overflow=False
+
+        def add(key,title,color,parent=None,reason='',proposed=False):
             names[key]=title
             colors[key]=color
-        def edge(a,b,reason,proposed=False):
-            if a==b:return
-            old=edges.get((a,b))
-            if not old or old[1]:edges[a,b]=(reason,proposed)
-            if b not in children[a]:children[a].append(b)
-        palette={'Project':'#a99beb','Area':'#81adca','Recource':'#d4ad7e','Archive':'#9a96a6'}
-        roots=[]
-        for kind,color in palette.items():
-            key=('kind',kind);roots.append(key);node(key,'Resource' if kind=='Recource' else kind,color)
-        for sid,kind,name in self.lib.db.execute('SELECT id,kind,name FROM para_space ORDER BY name'):
-            key=('space',sid);node(key,name,palette[kind]);edge(('kind',kind),key,'PARA 소속')
-        for sid,name in self.lib.db.execute('SELECT project_id,name FROM pc_project_topic'):
-            key=('topic',sid,name);node(key,name,'#88b6a6');edge(('space',sid),key,'소주제')
-        for rid,title in self.lib.db.execute('SELECT id,title FROM record ORDER BY created_at'):
-            node(('record',rid),title,'#b0adb9')
-        for sid,rid,state,reason,topic in self.lib.db.execute("""SELECT l.para_space_id,l.record_id,l.state,l.reason,COALESCE(o.name,t.name)
-            FROM para_link l LEFT JOIN pc_topic t ON t.record_id=l.record_id
-            LEFT JOIN pc_project_record_topic o ON o.project_id=l.para_space_id AND o.record_id=l.record_id
-            WHERE l.state IN ('confirmed','proposed')"""):
-            parent=('space',sid)
-            if topic:
-                key=('topic',sid,topic);node(key,topic,'#88b6a6')
-                edge(parent,key,'소주제',state=='proposed');parent=key
-            edge(parent,('record',rid),reason,state=='proposed')
-        hierarchy={k:list(v) for k,v in children.items()}
-        self.hierarchy=hierarchy
-        for a,b,reason,state in self.lib.db.execute("SELECT from_record_id,to_record_id,reason,state FROM record_relation WHERE state IN ('confirmed','proposed')"):
-            edge(('record',a),('record',b),reason or '관련 기록',state=='proposed')
-        self.names=names;self.neighbors=defaultdict(dict)
+            if parent is not None:
+                edges[parent,key]=proposed
+                neighbors[parent][key]=neighbors[key][parent]=('제안 · ' if proposed else '')+reason
+
+        scope=self.scope
+        if scope is None or scope[0]=='kind':
+            kinds=[scope[1]] if scope else KINDS
+            for kind in kinds:
+                key=('kind',kind)
+                add(key,self.kind_name(kind),KINDS[kind])
+                rows=self.browser.spaces(kind,GRAPH_SPACES+1)
+                overflow |= len(rows)>GRAPH_SPACES
+                children=[]
+                for row in rows[:GRAPH_SPACES]:
+                    child=('space',row['id'])
+                    add(child,f"{row['name']} · {row['total']:,}",KINDS[kind],key,'PARA 소속')
+                    children.append(child)
+                groups.append((key,children))
+            if scope is None and (pending:=self.browser.pending_count()):
+                key=('pending',)
+                add(key,f'연결 대기 · {pending:,}','#c5a389')
+                groups.append((key,[]))
+        else:
+            add(scope,self.scope_name(scope),'#88b6a6')
+            children=[]
+            if scope[0]=='space':
+                rows=self.browser.topics(scope[1],GRAPH_TOPICS+1)
+                overflow |= len(rows)>GRAPH_TOPICS
+                for row in rows[:GRAPH_TOPICS]:
+                    key=('topic',scope[1],row['name'])
+                    add(key,f"{row['name']} · {row['total']:,}",'#88b6a6',scope,'소프로젝트')
+                    children.append(key)
+            visible_files=0
+            for row in self.browser.records(scope):
+                if not self.browser.graph_visible(row):
+                    overflow=True
+                    continue
+                if visible_files==GRAPH_FILES:
+                    overflow=True
+                    break
+                key=('record',row['id'])
+                add(key,row['title'],'#b0adb9',scope,row['reason'],row['state']=='proposed')
+                children.append(key)
+                visible_files+=1
+            groups.append((scope,children))
+            for a,b,reason,state in self.browser.visible_relations(
+                    [key[1] for key in children if key[0]=='record']):
+                left,right=('record',a),('record',b)
+                edges[left,right]=state=='proposed'
+                neighbors[left][right]=neighbors[right][left]=reason or '관련 기록'
+
+        self.names,self.neighbors=names,neighbors
         positions={}
-        @lru_cache(None)
-        def weight(k):
-            return sum(weight(i) for i in hierarchy.get(k,[])) or 1
-        radii=[max(140,weight(root)*18) for root in roots]
-        for index,root in enumerate(roots):
-            radius=radii[index]
-            cx=0 if index%2==0 else max(radii[::2])+max(radii[1::2])+160
-            cy=0 if index<2 else max(radii[:2])+max(radii[2:])+120
-            def place(k,start,end,depth):
-                angle=(start+end)/2
-                positions.setdefault(k,(cx+cos(angle)*depth*radius/3,cy+sin(angle)*depth*radius/3))
-                cursor=start
-                for child in hierarchy.get(k,[]):
-                    span=(end-start)*weight(child)/weight(k)
-                    place(child,cursor,cursor+span,depth+1);cursor+=span
-            place(root,-tau/2,tau/2,0)
-        missing=[k for k in names if k not in positions]
-        
-        columns=max(1,ceil(sqrt(len(missing))))
-        y=max(y for x,y in positions.values())+120
-        for i,k in enumerate(missing):positions[k]=(200+i%columns*175,y+i//columns*75)
-        # Relax the initial layout around actual links. Bound pairwise work on large vaults.
-        if len(positions)<=180:
-            anchors=positions.copy()
-            keys=list(positions)
-            for _ in range(55):
-                motion={k:[0.,0.] for k in keys}
-                for index,k in enumerate(keys):
-                    x,y=positions[k]
-                    for peer in keys[index+1:]:
-                        dx=x-positions[peer][0];dy=y-positions[peer][1]
-                        dist=max(1.,sqrt(dx*dx+dy*dy))
-                        force=min(8.,30000/(dist*dist))/dist
-                        for axis,step in enumerate((dx*force,dy*force)):
-                            motion[k][axis]+=step;motion[peer][axis]-=step
-                for a,b in edges:
-                    dx=positions[b][0]-positions[a][0];dy=positions[b][1]-positions[a][1]
-                    pull=.06*(1-100/max(1.,sqrt(dx*dx+dy*dy)))
-                    for axis,step in enumerate((dx*pull,dy*pull)):
-                        motion[a][axis]+=step;motion[b][axis]-=step
-                for k,(x,y) in list(positions.items()):
-                    positions[k]=(x+motion[k][0]+.025*(anchors[k][0]-x),
-                                  y+motion[k][1]+.025*(anchors[k][1]-y))
+        for group_index,(root,children) in enumerate(groups):
+            columns=min(4,max(1,ceil(sqrt(len(children)))))
+            left=group_index%2*900 if scope is None else 0
+            top=group_index//2*340 if scope is None else 0
+            positions[root]=(left+(columns-1)*105,top)
+            for index,child in enumerate(children):
+                positions[child]=(left+index%columns*210,top+80+index//columns*70)
+
         old_scene=self.scene
         self.scene=QGraphicsScene(self)
         self.view.setScene(self.scene)
         self.scene.selectionChanged.connect(self.selection_changed)
         old_scene.deleteLater()
-        self.scene.blockSignals(True)
-        self.nodes={};self.lines={}
+        self.nodes={}
+        self.lines={}
         self.label_state=None
-        self.pending_label=None
-        if missing:
-            caption=self.scene.addSimpleText('PARA 연결 대기 · '+str(len(missing))+'건')
-            caption.setBrush(QColor('#b6b3c1'));caption.setPos(165,y-46)
-            self.pending_label=caption
-        for (a,b),(reason,proposed) in edges.items():
-            self.neighbors[a][b]=self.neighbors[b][a]=('제안 · ' if proposed else '')+reason
+        for (a,b),proposed in edges.items():
             pen=QPen(QColor('#777484'),1.25)
             if proposed:pen.setStyle(Qt.PenStyle.DashLine)
             self.lines[a,b]=self.scene.addLine(*positions[a],*positions[b],pen)
-        for k,title in names.items():
-            radius=min(20,7+sqrt(len(self.neighbors[k]))*2)+(4 if k[0]=='kind' else 0)
-            dot=self.scene.addEllipse(-radius,-radius,2*radius,2*radius,QPen(Qt.PenStyle.NoPen),QColor(colors[k]))
-            dot.setPos(*positions[k]);dot.setZValue(1);dot.setToolTip(title)
+        for key,title in names.items():
+            radius=14 if key[0]!='record' else 7
+            dot=self.scene.addEllipse(-radius,-radius,2*radius,2*radius,QPen(Qt.PenStyle.NoPen),QColor(colors[key]))
+            dot.setPos(*positions[key]);dot.setZValue(1);dot.setToolTip(title)
             dot.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable)
-            dot.setData(0,k);self.nodes[k]=dot
-            caption=self.scene.addSimpleText(title if len(title)<=19 else title[:18]+'…')
+            dot.setData(0,key);self.nodes[key]=dot
+            caption=self.scene.addSimpleText(title if len(title)<=23 else title[:22]+'…')
             caption.setFont(QFont('Malgun Gothic',11))
-            caption.setBrush(QColor('#e1dee9'));caption.setParentItem(dot);caption.setPos(-caption.boundingRect().width()/2,radius+2)
+            caption.setBrush(QColor('#e1dee9'));caption.setParentItem(dot)
             caption.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
-        self.scene.blockSignals(False)
-        self.reset()
-        if previous in names:self.select(previous)
+        self.local.setText('트리에서 전체 항목 보기' if overflow else '이 위치를 트리에서 보기')
+        self.selected_key=self.selected_key if self.selected_key in names else scope
+        self.describe(self.selected_key)
+        self.fit()
+        self.reveal(self.selected_key)
         QTimer.singleShot(0,self.fit)
 
     def fit(self):
-        rect=self.scene.itemsBoundingRect().adjusted(-30,-30,30,30)
+        rect=self.scene.itemsBoundingRect().adjusted(-35,-35,35,35)
         self.view.setSceneRect(rect)
         self.view.fitInView(rect,Qt.AspectRatioMode.KeepAspectRatio)
-
-    def reset(self):
-        self.label_state=None
-        self.scene.clearSelection()
-        if self.pending_label:self.pending_label.show()
-        for item in [*self.nodes.values(),*self.lines.values()]:
-            item.show();item.setOpacity(1)
-        self.topic_button.setEnabled(False);self.rename_button.setEnabled(False)
-        self.selected_key=None
-        self.local_keys=None
-        self.branch=set()
-        self.reveal(None)
-        self.heading.setText('노드를 선택하세요')
-        self.local.setEnabled(False);self.links.clear();self.open_file.hide();self.fit()
+        scale=self.view.transform().m11()
+        if scale>1.5:self.view.scale(1.5/scale,1.5/scale)
 
     def selection_changed(self):
-        selected=self.scene.selectedItems()
-        if selected:self.select(tuple(selected[0].data(0)))
+        items=self.scene.selectedItems()
+        if not items:return
+        key=tuple(items[0].data(0))
+        self.selected_key=key
+        self.describe(key)
+        self.update_location()
 
-    def select(self,k,center=False):
-        self.label_state=None
-        k=tuple(k)
-        self.local_keys=None
-        if self.pending_label:self.pending_label.show()
-        self.selected_key=k
-        project=k[0]=='space' and ('kind','Project') in self.neighbors[k]
-        area=k[0]=='space' and ('kind','Area') in self.neighbors[k]
-        self.topic_button.setEnabled(project);self.rename_button.setEnabled(project or area)
-        near=self.neighbors[k]
-        for key,item in self.nodes.items():
-            item.show();item.setOpacity(1 if key==k or key in near else .28)
-        for pair,line in self.lines.items():
-            line.show();line.setOpacity(1 if k in pair else .15)
-        self.heading.setText(self.names[k])
-        self.local.setEnabled(True);self.open_file.setVisible(k[0]=='record')
+    def describe(self,key):
+        self.heading.setText(self.names.get(key,'프로젝트를 선택하세요'))
+        self.open_file.setVisible(bool(key and key[0]=='record'))
         self.links.clear()
-        for other,reason in near.items():
-            row=QListWidgetItem(self.names[other]+'\n'+reason);row.setData(256,other);self.links.addItem(row)
-        if center:self.view.centerOn(self.nodes[k])
-        self.reveal(k)
+        if not key:return
+        for other,reason in self.neighbors[key].items():
+            self.link_row(other,self.names[other],reason)
+        if key[0]=='record':
+            for row in self.browser.record_scopes(key[1]):
+                destination=('topic',row['id'],row['topic']) if row['topic'] else ('space',row['id'])
+                if destination!=self.scope:
+                    title=row['name']+(' / '+row['topic'] if row['topic'] else '')
+                    self.link_row(destination,title,'함께 연결된 공간')
+
+    def link_row(self,key,title,reason):
+        row=QListWidgetItem(title+'\n'+reason)
+        row.setData(256,key)
+        self.links.addItem(row)
+
+    def select(self,key,center=False):
+        key=tuple(key)
+        if key[0]!='record':
+            self.open_scope(key)
+            return
+        if key not in getattr(self,'nodes',{}):
+            rows=self.browser.record_scopes(key[1])
+            if rows:
+                row=rows[0]
+                self.open_scope(('topic',row['id'],row['topic']) if row['topic'] else ('space',row['id']))
+            else:
+                self.open_scope(('pending',))
+        if self.stack.currentWidget()!=self.tree and key in self.nodes:
+            self.nodes[key].setSelected(True)
+            if center:self.view.centerOn(self.nodes[key])
+            self.reveal(key)
+
+    def activate_node(self,key):
+        if key[0]=='record':
+            self.preview_record(key)
+        elif key!=self.scope:
+            self.open_scope(key)
+
+    def tree_row(self,parent,key,title,count=None,branch=False):
+        item=QTreeWidgetItem(parent,[title,'' if count is None else f'{count:,}'])
+        item.setData(0,Qt.ItemDataRole.UserRole,key)
+        if branch:item.setChildIndicatorPolicy(QTreeWidgetItem.ChildIndicatorPolicy.ShowIndicator)
+        return item
+
+    @staticmethod
+    def tree_key(item):
+        return tuple(item.data(0,Qt.ItemDataRole.UserRole)) if item else None
+
+    def populate_tree(self,item):
+        if item.data(0,Qt.ItemDataRole.UserRole+1):return
+        key=self.tree_key(item)
+        item.setData(0,Qt.ItemDataRole.UserRole+1,True)
+        if key[0]=='kind':
+            self.tree_page(item,key,'spaces')
+        else:
+            if key[0]=='space':self.tree_page(item,key,'topics')
+            self.tree_page(item,key,'records')
+
+    def tree_page(self,item,key,section,offset=0):
+        if section=='spaces':
+            rows=self.browser.spaces(key[1],PAGE_SIZE+1,offset)
+            for row in rows[:PAGE_SIZE]:
+                self.tree_row(item,('space',row['id']),row['name'],row['total'],branch=True)
+        elif section=='topics':
+            rows=self.browser.topics(key[1],PAGE_SIZE+1,offset)
+            for row in rows[:PAGE_SIZE]:
+                self.tree_row(item,('topic',key[1],row['name']),row['name'],row['total'],branch=True)
+        else:
+            rows=self.browser.records(key,PAGE_SIZE+1,offset).fetchall()
+            for row in rows[:PAGE_SIZE]:
+                path=row['repo_path']
+                relative=path.split('/',1)[-1] if isinstance(path,str) and path else ''
+                title=Path(relative).name or row['title']
+                child=self.tree_row(item,('record',row['id']),title)
+                if relative:
+                    child.setToolTip(0,row['title']+'\n'+relative)
+                    if '/' in relative:child.setText(2,relative.rsplit('/',1)[0])
+        if not rows and not item.childCount():
+            self.tree_row(item,('empty',),'표시할 항목 없음')
+        if len(rows)>PAGE_SIZE:
+            label={'spaces':'프로젝트 더 보기','topics':'소프로젝트 더 보기','records':'파일 더 보기'}[section]
+            self.tree_row(item,('more',section,offset+PAGE_SIZE),label)
+
+    def activate_tree_item(self,item,column):
+        key=self.tree_key(item)
+        if key[0]=='record':
+            self.preview_record(key)
+        elif key[0]=='more':
+            parent=item.parent()
+            parent.removeChild(item)
+            self.tree_page(parent,self.tree_key(parent),key[1],key[2])
+
+    def tree_selection(self,item,previous):
+        key=self.tree_key(item)
+        if key and key[0]=='record':
+            self.scope=self.tree_key(item.parent())
+            self.selected_key=key
+        elif key and key[0] in ('kind','space','topic','pending'):
+            self.scope=self.selected_key=key
+        self.update_location()
+
+    def sync_tree(self):
+        parent=self.tree.invisibleRootItem()
+        branch=None
+        for key in self.trail(self.scope):
+            section={'kind':None,'space':'spaces','topic':'topics','pending':None}[key[0]]
+            while True:
+                children=[parent.child(i) for i in range(parent.childCount())]
+                branch=next((child for child in children if self.tree_key(child)==key),None)
+                if branch:break
+                more=next((child for child in children if self.tree_key(child)[:2]==('more',section)),None)
+                if not more:break
+                self.activate_tree_item(more,0)
+            if not branch:break
+            branch.setExpanded(True)
+            self.populate_tree(branch)
+            parent=branch
+        if branch:
+            for index in range(branch.childCount()):
+                child=branch.child(index)
+                if self.tree_key(child)==self.selected_key:
+                    branch=child
+                    break
+        self.tree.setCurrentItem(branch)
+        if branch:self.tree.scrollToItem(branch)
+
+    def tree_menu(self,position):
+        item=self.tree.itemAt(position)
+        key=self.tree_key(item)
+        if key and key[0] in ('space','topic','record'):
+            self.node_menu(key,self.tree.viewport().mapToGlobal(position))
 
     def reveal(self,k):
         k=k or self.selected_key
         branch={k,*self.neighbors[k]} if k else set()
-        visible=self.local_keys
-        state=(k,frozenset(visible) if visible is not None else None,self.view.transform().m11())
+        state=(k,self.view.transform().m11())
         if self.label_state==state:return
         self.label_state=state
         candidates=[]
         occupied=[]
-        if self.pending_label and visible is None:
-            occupied.append(self.pending_label.sceneBoundingRect())
         for key,item in self.nodes.items():
-            item.setVisible(visible is None or key in visible)
             item.setOpacity(1 if not k or key in branch else .42)
             item.childItems()[0].hide()
-            if item.isVisible():
-                occupied.append(item.sceneBoundingRect())
-                if key[0] in ('kind','space') or key in branch:
-                    candidates.append(key)
+            occupied.append(item.sceneBoundingRect())
+            if key[0]!='record' or key in branch:
+                candidates.append(key)
         gap=max(3,3/self.view.transform().m11())
         for key in sorted(candidates,key=lambda key:(key!=k,key not in branch,key[0]!='space')):
             dot=self.nodes[key]
@@ -298,7 +496,6 @@ class ParaGraph(QWidget):
                 occupied.append(rect)
                 break
         for pair,line in self.lines.items():
-            line.setVisible(visible is None or all(endpoint in visible for endpoint in pair))
             active=k in pair
             pen=line.pen()
             pen.setColor(QColor('#c3b1ff' if active else '#777484'))
@@ -324,14 +521,20 @@ class ParaGraph(QWidget):
         if key[0]=='record':
             self.record_menu(key[1],position)
             return
-        if key[0]=='space' and not any(('kind', kind) in self.neighbors[key] for kind in ('Project','Area')):return
-        if key[0]=='topic' and ('kind','Project') not in self.neighbors[('space',key[1])]:return
+        kind=self.browser.kind(key[1])
+        if key[0]=='space' and kind not in ('Project','Area'):return
+        if key[0]=='topic' and kind!='Project':return
         menu=QMenu(self)
         rename=menu.addAction('이름 변경')
-        if menu.exec(position)==rename:
+        folder=self.lib.project_folder(key[1]) if key[0]=='space' and kind=='Project' else None
+        open_folder=menu.addAction('작업 폴더 열기') if folder and folder.is_dir() else None
+        action=menu.exec(position)
+        if action==rename:
             self.select(key)
             if key[0]=='space':self.rename_project()
             else:self.rename_topic()
+        elif open_folder and action==open_folder:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
     def record_menu(self,record_id,position):
         links=self.lib.db.execute('''
@@ -391,14 +594,19 @@ class ParaGraph(QWidget):
                     reason=excluded.reason,state='confirmed',created_by='user'
             ''',(uid(),record_id,target_space_id))
         self.reload()
+        row=next((row for row in self.browser.record_scopes(record_id) if row['id']==target_space_id),None)
+        if row:
+            scope=('topic',target_space_id,row['topic']) if row['topic'] else ('space',target_space_id)
+            self.open_scope(scope)
         self.select(('record',record_id),True)
 
     def rename_project(self):
         key=self.selected_key
         if not key or key[0]!='space':return
-        kind='Project' if ('kind','Project') in self.neighbors[key] else 'Area'
-        name,ok=QInputDialog.getText(self,'공간 이름 변경','새 이름',text=self.names[key])
-        if not ok or not name.strip() or name.strip()==self.names[key]:return
+        kind=self.browser.kind(key[1])
+        current_name=self.space_name(key[1])
+        name,ok=QInputDialog.getText(self,'공간 이름 변경','새 이름',text=current_name)
+        if not ok or not name.strip() or name.strip()==current_name:return
         if self.lib.db.execute("SELECT 1 FROM para_space WHERE kind=? AND name=? AND id<>?",
                                (kind,name.strip(),key[1])).fetchone():
             QMessageBox.information(self,'이름 확인','이미 사용 중인 공간 이름이에요.');return
@@ -412,7 +620,7 @@ class ParaGraph(QWidget):
     def rename_topic(self):
         key=self.selected_key
         if not key or key[0]!='topic':return
-        if ('kind','Project') not in self.neighbors[('space',key[1])]:return
+        if self.browser.kind(key[1])!='Project':return
         project_id,old_name=key[1],key[2]
         name,ok=QInputDialog.getText(self,'소프로젝트 이름 변경','새 이름',text=old_name)
         if not ok or not name.strip():return
@@ -435,19 +643,19 @@ class ParaGraph(QWidget):
                 WHERE l.para_space_id=? AND l.state IN ('confirmed','proposed') AND COALESCE(o.name,t.name)=?
                 ON CONFLICT(project_id,record_id) DO UPDATE SET name=excluded.name""",
                 (name,project_id,old_name))
+        self.scope=self.selected_key=('topic',project_id,name)
         self.reload()
-        self.select(('topic',project_id,name),True)
 
     def add_topic(self):
         pid=self.selected_key[1]
-        name,ok=QInputDialog.getText(self,'소주제 추가',self.names[self.selected_key]+' 안에 만들 소주제')
+        name,ok=QInputDialog.getText(self,'소주제 추가',self.space_name(pid)+' 안에 만들 소주제')
         if not ok or not name.strip():return
         with self.lib.db:self.lib.db.execute('INSERT OR IGNORE INTO pc_project_topic VALUES (?,?)',(pid,name.strip()))
         self.reload();self.select(('topic',pid,name.strip()),True)
 
     def preview_record(self,k):
-        path=Path(self.lib.source(k[1])['path'])
-        if not path.is_file():
+        path=self.original_path(k[1])
+        if path is None or not path.is_file():
             QMessageBox.information(self,'원본 파일','현재 원본 위치에서 파일을 찾을 수 없어요.');return
         dialog=QDialog(self)
         dialog.setWindowTitle('현재 원본 · '+path.name)
@@ -473,19 +681,13 @@ class ParaGraph(QWidget):
         layout.addWidget(open_button)
         dialog.exec()
 
-    def focus_local(self):
-        k=self.selected_key
-        self.local_keys={k,*self.neighbors[k]}
-        self.reveal(k)
-        if self.pending_label:self.pending_label.hide()
-        rect=self.nodes[k].sceneBoundingRect()
-        for key,item in self.nodes.items():
-            item.setVisible(key==k or key in self.neighbors[k])
-            if item.isVisible():rect=rect.united(item.mapRectToScene(item.childrenBoundingRect().united(item.boundingRect())))
-        for pair,line in self.lines.items():line.setVisible(k in pair)
-        self.view.fitInView(rect.adjusted(-70,-70,70,70),Qt.AspectRatioMode.KeepAspectRatio)
+    def original_path(self,record_id):
+        if self.lib.db.execute('SELECT 1 FROM pc_setting WHERE key=?',('source:'+record_id,)).fetchone():
+            source=self.lib.source(record_id)
+            if source.get('path'):return Path(source['path'])
+        return None
 
     def open_original(self):
-        path=Path(self.lib.source(self.selected_key[1])['path'])
-        if not path.is_file() or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+        path=self.original_path(self.selected_key[1])
+        if path is None or not path.is_file() or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
             QMessageBox.information(self,'원본 파일','현재 원본 위치에서 파일을 열 수 없어요.')
