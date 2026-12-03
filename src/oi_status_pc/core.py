@@ -165,10 +165,13 @@ class Library:
                 target.write_bytes(data)
                 copies.append((str(folder / relative),rid))
             (stage/'AGENTS.md').write_text('작업맥락.md에서 목적과 출처를 확인하세요. 새 산출물과 작업 메모는 이 폴더에 남겨주세요.',encoding='utf-8')
+            from .work_records import install_guidelines
+            guide=install_guidelines(stage)
             root_id = uid()
             with self.db:
                 self.db.execute("INSERT INTO source_root(id,device_id,kind,location,consented_at) VALUES (?,?,?,?,?)",(root_id,self.device,'folder',str(folder),now()))
                 self.db.execute('INSERT INTO pc_setting VALUES (?,?)',('workspace:'+root_id,pid))
+                self.db.execute('INSERT OR REPLACE INTO pc_setting VALUES (?,?)',('oi-guideline:'+str(folder/'AGENTS.md'),hashlib.sha256(guide.read_bytes()).hexdigest()))
                 for path,rid in copies:
                     self.db.execute('INSERT INTO pc_setting VALUES (?,?)',('origin:'+path,rid))
                 stage.rename(folder)
@@ -181,6 +184,9 @@ class Library:
         if (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size):
             raise OSError('저장 중인 파일: 다음 캡처에서 재시도')
         sha = hashlib.sha256(data).hexdigest()
+        generated=self.db.execute('SELECT value FROM pc_setting WHERE key=?',('oi-guideline:'+str(path),)).fetchone() if path.name=='AGENTS.md' else None
+        if generated and generated[0]==sha:
+            return batch_id, 0
         old = self.db.execute('SELECT * FROM pc_snapshot WHERE path=?', (str(path),)).fetchone()
         if old and old['sha'] == sha:
             return batch_id, 0
@@ -189,6 +195,13 @@ class Library:
                                 (str(path),)).fetchone()
         origin = self.db.execute('SELECT value FROM pc_setting WHERE key=?',
                                  ('origin:' + str(path),)).fetchone()
+        owner=workspace[0] if workspace else None
+        for folder,pid in getattr(self,'_capture_projects',()):
+            if path.is_relative_to(folder):
+                owner=pid; break
+        if owner is None and old and not baseline:
+            prior_projects=self.db.execute("SELECT p.id FROM para_link l JOIN para_space p ON p.id=l.para_space_id WHERE l.record_id=? AND l.state='confirmed' AND p.kind IN ('Project','Area')",(old['record_id'],)).fetchall()
+            if len(prior_projects)==1: owner=prior_projects[0][0]
         if batch_id is None:
             batch_id = recovery.start(trigger)
         recovery.stage(batch_id, data, {
@@ -199,7 +212,7 @@ class Library:
             'file_id': prior[0] if prior else uid(),
             'new_file': not bool(prior),
             'location_id': uid() if not prior else None,
-            'workspace_id': workspace[0] if workspace else None,
+            'workspace_id': owner,
             'origin_id': origin[0] if origin else None,
         })
         return batch_id, 1
@@ -213,6 +226,10 @@ class Library:
         if transfer_errors:
             return '0개 파일 반영', transfer_errors
         recovery = CaptureRecovery(self)
+        managed=self.db.execute("SELECT value FROM pc_setting WHERE key='managed_workspace_root'").fetchone()
+        self._capture_projects=[]
+        if managed:
+            self._capture_projects=sorted([(Path(managed[0])/r['relative_path'],r['para_space_id']) for r in self.db.execute("SELECT m.* FROM pc_managed_space_path m JOIN para_space p ON p.id=m.para_space_id WHERE p.kind IN ('Project','Area')")],key=lambda x:len(x[0].parts),reverse=True)
         recovered = recovery.recover()
         count, errors, batch_id = 0, [], None
         for root in self.db.execute('SELECT * FROM source_root WHERE enabled=1').fetchall():
@@ -293,7 +310,8 @@ class Library:
                 if result['project_id']:
                     self.link(rid,result['project_id'],result['reason'],'proposed')
                 if result['question']:
-                    self.db.execute('INSERT INTO context_question(id,record_id,question,created_at) VALUES (?,?,?,?)',(uid(),rid,result['question'],now()))
+                    from .work_records import WorkRecords
+                    WorkRecords(self).propose_question(rid,result['question'],result['project_id'] or None)
                 self.db.execute("UPDATE pc_pending SET state='ready',error=NULL WHERE record_id=?",(rid,))
                 done+=1
             except Exception as exc:
@@ -303,6 +321,8 @@ class Library:
 
     def link(self,rid,pid,reason,state='confirmed'):
         self.db.execute('INSERT INTO para_link(id,record_id,para_space_id,reason,state,created_by) VALUES (?,?,?,?,?,?) ON CONFLICT(record_id,para_space_id) DO UPDATE SET reason=excluded.reason,state=excluded.state',(uid(),rid,pid,reason,state,'user' if state=='confirmed' else 'ai'))
+        from .work_records import WorkRecords
+        WorkRecords(self).sync_record(rid)
         self.db.commit()
 
     def search(self, text=''):

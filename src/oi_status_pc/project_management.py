@@ -8,6 +8,7 @@ from pathlib import Path
 from .core import now, uid
 from .managed_workspace import ManagedWorkspace, digest, safe_part, suggested_mode
 from .para_structure import ParaStructure
+from .work_records import WorkRecords, install_guidelines
 
 
 def work_day():
@@ -20,6 +21,7 @@ class ProjectManagement:
         self.db = library.db
         self.managed = ManagedWorkspace(library)
         self.structure = ParaStructure(library)
+        self.work = WorkRecords(library)
 
     def projects(self):
         return self.db.execute("SELECT id,name,kind,grouping_criterion FROM para_space "
@@ -82,7 +84,10 @@ class ProjectManagement:
         try:
             if parent_id:
                 self.structure.connect(parent_id, project_id, 'project_child', '사용자가 생성한 소프로젝트')
-            self.project_folder(project_id)
+            folder=self.project_folder(project_id)
+            guide=install_guidelines(folder)
+            with self.db:
+                self.db.execute('INSERT OR REPLACE INTO pc_setting VALUES (?,?)',('oi-guideline:'+str(guide),digest(guide)))
         except Exception:
             with self.db:
                 self.db.execute('DELETE FROM pc_managed_space_path WHERE para_space_id=?', (project_id,))
@@ -314,14 +319,21 @@ class ProjectManagement:
         with self.db:
             self.db.execute('INSERT INTO pc_project_task(id,project_id,title,created_at) VALUES (?,?,?,?)',
                             (task_id, project_id, title, now()))
+            self.work.record_task(task_id,project_id,title,'created')
+        if self.db.execute('SELECT 1 FROM pc_project_lifecycle WHERE project_id=?',(project_id,)).fetchone():
+            self.structure.note_user_activity(project_id)
         return task_id
 
     def set_task_done(self, task_id, done):
+        row=self.db.execute('SELECT * FROM pc_project_task WHERE id=?',(task_id,)).fetchone()
+        if not row: raise ValueError('할 일을 찾을 수 없습니다.')
+        state='done' if done else 'open'
+        if row['state']==state: return
         with self.db:
-            changed = self.db.execute("UPDATE pc_project_task SET state=?,completed_at=? WHERE id=?",
-                                      ('done' if done else 'open', now() if done else None, task_id))
-            if not changed.rowcount:
-                raise ValueError('할 일을 찾을 수 없습니다.')
+            self.db.execute("UPDATE pc_project_task SET state=?,completed_at=? WHERE id=?",(state,now() if done else None,task_id))
+            self.work.record_task(task_id,row['project_id'],row['title'],state)
+        if self.db.execute('SELECT 1 FROM pc_project_lifecycle WHERE project_id=?',(row['project_id'],)).fetchone():
+            self.structure.note_user_activity(row['project_id'])
 
     def _legacy_journal_owner(self, record_ids):
         projects = set()

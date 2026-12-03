@@ -10,6 +10,7 @@ from .core import uid, now
 from .ai_input_policy import CapturedInputPolicy
 from .codex_cli import login_required, resolve_codex
 from .prompt_text import load_prompt
+from .work_records import WorkRecords
 
 FIELDS = ('record_id','title','body','project_id','reason','question','decision','topic','category')
 SCHEMA = {'type':'object','properties':{'records':{'type':'array','items':{'type':'object','properties':{k:({'type':'string','enum':['grounded','ask_user']} if k=='decision' else {'type':'string'}) for k in FIELDS},'required':list(FIELDS),'additionalProperties':False}}},'required':['records'],'additionalProperties':False}
@@ -67,8 +68,10 @@ def apply(lib, proposals, allowed):
             if p['project_id']:
                 state='confirmed' if p['decision']=='grounded' else 'proposed'
                 lib.db.execute('INSERT INTO para_link(id,record_id,para_space_id,reason,state,created_by) VALUES (?,?,?,?,?,?) ON CONFLICT(record_id,para_space_id) DO NOTHING',(uid(),rid,p['project_id'],p['reason'],state,'ai'))
+            work=WorkRecords(lib)
+            work.sync_record(rid)
             if p['question']:
-                lib.db.execute('INSERT INTO context_question(id,record_id,question,created_at) VALUES (?,?,?,?)',(uid(),rid,p['question'],now()))
+                work.propose_question(rid,p['question'],p['project_id'] or None)
             lib.db.execute("UPDATE pc_pending SET state=?,error=NULL WHERE record_id=?",('ready',rid))
 
 def audit_calls(path, targets, *, completed_calls=None):
@@ -104,7 +107,7 @@ category는 변화 의미 여섯 가지 중 하나 또는 빈 문자열이다.
 decision은 grounded 또는 ask_user다. ask_user도 처리와 기존 공간 연결을 막지 않는다.
 project_id는 입력된 기존 공간 ID만 사용한다. 연결 근거가 전혀 없으면 빈 문자열을 반환한다.
 추정은 reason에 명시하고 title/body에는 확인한 변화만 쓴다.
-question은 필요한 맥락 질문 하나 또는 빈 문자열이다.
+question은 사용자가 현재 진행에 도움을 얻을 수 있는 중요한 부족한 맥락 하나 또는 빈 문자열이다. 이미 사용자 답변이나 직접 결정이 확인되면 같은 내용을 다시 묻지 않는다. 사용자의 의도와 AI의 추정·제안을 구분하고, 불확실한 결과·판단을 사용자 결정으로 만들지 않는다.
 위의 파일 확인 지시보다 다음 입력 정책이 우선한다.
 원래 상대 경로, 파일명, 폴더 요약을 먼저 보고 판단한다.
 content_on_demand 기록은 근거가 더 필요할 때만 get_file_change를 조회한다.
@@ -131,9 +134,14 @@ def prepare_targets(lib, ids, policy):
             answers = [dict(r) for r in lib.db.execute(
                 'SELECT q.question,a.body FROM context_question q JOIN context_answer a '
                 'ON a.question_id=q.id WHERE q.record_id=?', (rid,))]
+        user_context=[]
+        if action=='content_on_demand':
+            user_context=[dict(r) for r in lib.db.execute('''SELECT c.kind,substr(c.body,1,1000) AS body
+              FROM pc_work_unit_record wr JOIN pc_work_context c ON c.unit_id=wr.unit_id
+              WHERE wr.record_id=? AND c.author='user' ORDER BY c.recorded_at DESC LIMIT 5''',(rid,))]
         targets.append(dict(id=rid, file=Path(source['path']).name, commit=source['commit'],
                             relative_path=decision['relative_path'], ai_input_action=action,
-                            baseline=source['file_baseline'], answers=answers))
+                            baseline=source['file_baseline'], answers=answers, known_user_context=user_context))
         sources.append((rid, source))
     return targets, policy.folder_summaries(sources)
 

@@ -224,6 +224,13 @@ class CaptureRecovery:
                                     'modified_ns': payload.get('modified_ns')}, ensure_ascii=False)))
                 self.db.execute("INSERT INTO git_capture_event VALUES (?,?,?)",
                                 (cid, eid, payload['repo_path']))
+            from .work_records import WorkRecords, AGENT_LOG_DIR
+            work=WorkRecords(self.library)
+            # All ordinary evidence is registered before agent logs can refer to it.
+            payloads=[json.loads(job['payload_json']) for job in jobs]
+            for payload in sorted(payloads,key=lambda p: Path(p['path']).parent.name==AGENT_LOG_DIR):
+                if not payload['baseline']:
+                    work.sync_record(payload['record_id'])
             for root_id in json.loads(batch['baseline_roots_json']):
                 self.db.execute("INSERT OR REPLACE INTO pc_setting VALUES (?,?)",
                                 ('baseline:' + root_id, 'yes'))

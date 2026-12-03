@@ -706,6 +706,7 @@ class Window(QMainWindow):
         self.worker.start()
         self.statusBar().showMessage('처리 중…')
     def finished(self,message):
+        if self._closed: return
         task_tag=getattr(self,'task_tag',None)
         self.task_tag=None
         if getattr(self,'collection_progress',None):
@@ -1413,13 +1414,11 @@ class Window(QMainWindow):
             self.save_context_answer(q,answer)
 
     def save_context_answer(self,q,answer):
-        from .core import uid,now
+        from .work_records import WorkRecords
+        if not WorkRecords(self.lib).answer(q['id'],answer): return
         with self.lib.db:
-            if not self.lib.db.execute("UPDATE context_question SET state='answered' WHERE id=? AND state='open'",(q['id'],)).rowcount:return
-            self.lib.db.execute('INSERT INTO context_answer(id,question_id,body,answered_at) VALUES (?,?,?,?)',(uid(),q['id'],answer,now()))
-            self.lib.db.execute("UPDATE pc_pending SET state='pending' WHERE record_id=? AND state='awaiting_context'",(q['record_id'],))
-        self.refresh()
-        self.draft()
+            self.lib.db.execute("UPDATE pc_pending SET state='ready' WHERE record_id=? AND state='awaiting_context'",(q['record_id'],))
+        self.refresh()  # human context is useful immediately; no extra AI request required
     def open_source(self):
         if self.selected():
             path=Path(self.lib.source(self.selected()[0])['current_path'])
