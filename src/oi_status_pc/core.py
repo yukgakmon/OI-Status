@@ -184,8 +184,8 @@ class Library:
         if (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size):
             raise OSError('저장 중인 파일: 다음 캡처에서 재시도')
         sha = hashlib.sha256(data).hexdigest()
-        generated=self.db.execute('SELECT value FROM pc_setting WHERE key=?',('oi-guideline:'+str(path),)).fetchone() if path.name=='AGENTS.md' else None
-        if generated and generated[0]==sha:
+        generated=getattr(self,'_capture_generated',{}).get(str(path))
+        if generated==sha:
             return batch_id, 0
         old = self.db.execute('SELECT * FROM pc_snapshot WHERE path=?', (str(path),)).fetchone()
         if old and old['sha'] == sha:
@@ -227,9 +227,10 @@ class Library:
             return '0개 파일 반영', transfer_errors
         recovery = CaptureRecovery(self)
         managed=self.db.execute("SELECT value FROM pc_setting WHERE key='managed_workspace_root'").fetchone()
+        self._capture_generated={key.split(':',1)[1]:value for key,value in self.db.execute("SELECT key,value FROM pc_setting WHERE key LIKE 'oi-guideline:%' OR key LIKE 'oi-generated:%'")}
         self._capture_projects=[]
         if managed:
-            self._capture_projects=sorted([(Path(managed[0])/r['relative_path'],r['para_space_id']) for r in self.db.execute("SELECT m.* FROM pc_managed_space_path m JOIN para_space p ON p.id=m.para_space_id WHERE p.kind IN ('Project','Area')")],key=lambda x:len(x[0].parts),reverse=True)
+            self._capture_projects=sorted([(Path(managed[0])/r['relative_path'],r['para_space_id']) for r in self.db.execute("SELECT m.* FROM pc_managed_space_path m JOIN para_space p ON p.id=m.para_space_id WHERE p.kind IN ('Project','Area','Recource')")],key=lambda x:len(x[0].parts),reverse=True)
         recovered = recovery.recover()
         count, errors, batch_id = 0, [], None
         for root in self.db.execute('SELECT * FROM source_root WHERE enabled=1').fetchall():

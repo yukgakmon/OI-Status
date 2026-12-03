@@ -11,9 +11,14 @@ from .ai_input_policy import CapturedInputPolicy
 from .codex_cli import login_required, resolve_codex
 from .prompt_text import load_prompt
 from .work_records import WorkRecords
+from .resource_wiki import ResourceWiki
 
 FIELDS = ('record_id','title','body','project_id','reason','question','decision','topic','category')
 SCHEMA = {'type':'object','properties':{'records':{'type':'array','items':{'type':'object','properties':{k:({'type':'string','enum':['grounded','ask_user']} if k=='decision' else {'type':'string'}) for k in FIELDS},'required':list(FIELDS),'additionalProperties':False}}},'required':['records'],'additionalProperties':False}
+RESOURCE_FIELDS=('record_id','topic','entry_key','kind','body','basis')
+SCHEMA['properties']['resources']={'type':'array','items':{'type':'object',
+    'properties':{k:{'type':'string'} for k in RESOURCE_FIELDS},'required':list(RESOURCE_FIELDS),'additionalProperties':False}}
+SCHEMA['required'].append('resources')
 def save(path, value):
     path.write_text(json.dumps(value,ensure_ascii=False,indent=2),encoding='utf-8')
 
@@ -115,6 +120,11 @@ content_on_demand 기록은 근거가 더 필요할 때만 get_file_change를 �
 metadata_only 기록은 목록만으로 판단한다. 원본을 읽었다고 쓰지 않는다.
 폴더 요약의 수치는 생성 자료의 개수다. 개별 파일의 내용이나 실제 사용을 추정하지 않는다.
 대상 record ID를 정확히 한 번씩 반환한다. MCP 도구만 사용한다.
+resources 배열에는 다시 활용할 가치가 있는 자료나 확인된 지식만 선별해서 제안한다. 모든 파일을 넣지 않으며 없으면 빈 배열이다.
+기존 Resource 주제 이름을 재사용하고 entry_key는 재사용할 구체 개념이나 자료명이다.
+각 항목은 record_id,topic,entry_key,kind(reference 또는 learning),body,basis(metadata 또는 content)이다.
+metadata는 reference만 허용한다. learning은 실제 본문/이미지/PDF 페이지를 읽은 내용만, 사용자 판단으로 꾸미지 않는다.
+프로젝트 작업물 그 자체, 일회성 변경, 생성 설정 파일은 위키에 복제하지 않는다. 별도 파일 조회는 하지 않는다.
 """
 
 def prepare_targets(lib, ids, policy):
@@ -184,25 +194,31 @@ def generate(lib, ids, policy=None, report_path=None):
             if login_required(proc.stderr):
                 raise RuntimeError('Codex CLI를 찾았지만 로그인 세션이 없습니다.')
             raise RuntimeError('Codex 실행 실패. 모델 접근 및 사용량을 확인하세요.')
-        evidence = audit_calls(base/'events',targets)
+        completed_calls=[]
+        evidence = audit_calls(base/'events',targets,completed_calls=completed_calls)
         metrics = dict(at=now(), model=os.environ.get('OI_CODEX_MODEL','gpt-5.6-sol'),
                        elapsed_seconds=round(time.perf_counter() - started, 3),
                        content_candidates=sum(t['ai_input_action'] == 'content_on_demand' for t in targets),
                        metadata_records=sum(t['ai_input_action'] == 'metadata_only' for t in targets),
                        **evidence)
-        proposals = json.loads((base/'answer.json').read_text(encoding='utf-8'))['records']
+        answer=json.loads((base/'answer.json').read_text(encoding='utf-8'))
+        proposals=answer['records']
+        resource_proposals=answer.get('resources',[])
         if report_path is not None:
             with report_path.open('x', encoding='utf-8') as stream:
-                json.dump({'metrics': metrics, 'records': proposals}, stream, ensure_ascii=False, indent=2)
+                json.dump({'metrics': metrics, 'records': proposals, 'resources': resource_proposals}, stream, ensure_ascii=False, indent=2)
         else:
             try:
-                logs = lib.home / 'logs'
-                logs.mkdir(exist_ok=True)
-                with (logs / 'ai-input-usage.jsonl').open('a', encoding='utf-8') as stream:
-                    stream.write(json.dumps(metrics) + '\n')
-            except OSError:
-                logging.getLogger(__name__).warning('AI 사용량 로그를 저장하지 못했습니다.')
-            apply(lib, proposals, [t['id'] for t in targets])
+                apply(lib, proposals, [t['id'] for t in targets])
+                metrics['resource_wiki']=ResourceWiki(lib).apply_proposals(resource_proposals,targets,completed_calls)
+            finally:
+                try:
+                    logs = lib.home / 'logs'
+                    logs.mkdir(exist_ok=True)
+                    with (logs / 'ai-input-usage.jsonl').open('a', encoding='utf-8') as stream:
+                        stream.write(json.dumps(metrics) + '\n')
+                except OSError:
+                    logging.getLogger(__name__).warning('AI 사용량 로그를 저장하지 못했습니다.')
     return f'{len(targets)}개 기록 처리 완료'
 
 
