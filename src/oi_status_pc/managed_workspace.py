@@ -92,7 +92,10 @@ class ManagedWorkspace:
         if not space:
             raise ValueError('존재하지 않는 PARA 공간입니다.')
         kind = 'Resource' if space['kind'] == 'Recource' else space['kind']
-        relative = Path(kind, *(safe_part(part) for part in re.split(r'[/\\]+', space['name'])))
+        parts = [safe_part(part) for part in re.split(r'[/\\]+', space['name'])]
+        # Existing mapped paths are authoritative. Nest only previously unplaced children.
+        parent = self.db.execute("SELECT parent_id FROM pc_para_edge WHERE child_id=? AND relation='project_child'", (space_id,)).fetchone()
+        relative = self._space_path(parent[0]).joinpath(*parts) if parent else Path(kind, *parts)
         if self.db.execute('SELECT 1 FROM pc_managed_space_path WHERE lower(relative_path)=lower(?)',
                            (relative.as_posix(),)).fetchone():
             relative = relative.with_name(relative.name + '_' + space_id[:8])

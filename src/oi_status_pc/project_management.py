@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .core import now, uid
 from .managed_workspace import ManagedWorkspace, digest, safe_part, suggested_mode
+from .para_structure import ParaStructure
 
 
 def work_day():
@@ -18,6 +19,7 @@ class ProjectManagement:
         self.lib = library
         self.db = library.db
         self.managed = ManagedWorkspace(library)
+        self.structure = ParaStructure(library)
 
     def projects(self):
         return self.db.execute("SELECT id,name,kind,grouping_criterion FROM para_space "
@@ -60,17 +62,26 @@ class ProjectManagement:
         folder.mkdir(parents=True, exist_ok=True)
         return folder
 
-    def create_project(self, name, criterion):
+    def create_project(self, name, criterion, parent_id=None):
         name, criterion = name.strip(), criterion.strip()
         if not name or not criterion:
             raise ValueError('Project 이름과 목표 또는 결과물을 입력하세요.')
         for part in name.replace('\\', '/').split('/'):
             safe_part(part)
-        if any(row['name'].casefold() == name.casefold() for row in self.projects()):
-            raise ValueError('같은 이름의 Project가 있습니다. 기존 Project를 이어서 사용하세요.')
+        if parent_id:
+            parent = self.db.execute("SELECT 1 FROM para_space WHERE id=? AND kind='Project' AND state<>'closed'", (parent_id,)).fetchone()
+            if not parent:
+                raise ValueError('진행할 수 있는 상위 Project를 선택하세요.')
+            siblings = self.structure.children(parent_id)
+        else:
+            siblings = [row for row in self.projects() if not self.structure.parents(row['id'])]
+        if any(row['name'].casefold() == name.casefold() for row in siblings):
+            raise ValueError('같은 위치에 같은 이름의 Project가 있습니다. 기존 Project를 이어서 사용하세요.')
         self.workspace_root()
         project_id = self.lib.project(name, criterion)
         try:
+            if parent_id:
+                self.structure.connect(parent_id, project_id, 'project_child', '사용자가 생성한 소프로젝트')
             self.project_folder(project_id)
         except Exception:
             with self.db:
@@ -84,7 +95,18 @@ class ProjectManagement:
         candidate = Path(path).resolve()
         if not candidate.is_relative_to(root) or (directory and not candidate.is_dir()):
             raise PermissionError('선택한 Project 폴더 안의 위치만 사용할 수 있습니다.')
+        # A child Project has its own identity and managed path. Use that project to edit its files.
+        for child in self._nested_spaces(project_id, root):
+            if candidate.is_relative_to(child):
+                raise PermissionError('별도의 하위 Project를 선택해 해당 자료를 관리하세요.')
         return candidate
+
+    def _nested_spaces(self, project_id, root):
+        workspace=self.workspace_root()
+        for row in self.db.execute('SELECT relative_path FROM pc_managed_space_path WHERE para_space_id<>?',(project_id,)):
+            path=(workspace / row[0]).resolve()
+            if path != root and path.is_relative_to(root):
+                yield path
 
     def create_folder(self, project_id, parent, name):
         parent = self._inside(project_id, parent, directory=True)
@@ -200,6 +222,8 @@ class ProjectManagement:
         if not target.parent.resolve().is_relative_to(root) or target.exists() or target.is_symlink():
             raise FileExistsError('같은 이름의 파일이나 폴더가 있습니다.')
         if old.is_dir():
+            if any(child.is_relative_to(old) for child in self._nested_spaces(project_id, root)):
+                raise ValueError('하위 Project를 포함한 폴더는 일반 파일 이동으로 변경할 수 없습니다.')
             for row in self.db.execute('SELECT location FROM source_root WHERE enabled=1'):
                 source_root = Path(row['location'])
                 if source_root == old or source_root.is_relative_to(old):

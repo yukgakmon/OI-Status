@@ -168,7 +168,14 @@ class ParaGraph(QWidget):
         if scope is None:return []
         if scope[0] in ('kind','pending'):return [scope]
         kind=self.browser.kind(scope[1])
-        return [('kind',kind),('space',scope[1])] + ([scope] if scope[0]=='topic' else [])
+        ancestors=[]
+        parent_id=scope[1]
+        while True:
+            parents=self.browser.hierarchy_parents(parent_id)
+            if not parents:break
+            parent_id=parents[0]['id']
+            ancestors.insert(0,('space',parent_id))
+        return [('kind',kind),*ancestors,('space',scope[1])] + ([scope] if scope[0]=='topic' else [])
 
     def scope_name(self,key):
         if key[0]=='kind':return self.kind_name(key[1])
@@ -290,8 +297,14 @@ class ParaGraph(QWidget):
                 projects.add(pid)
                 count=self.catalog.counts[pid]
                 self.dot(project,row['name'],center,KINDS[kind],11+min(14,2*log2(count+1)),count)
-                self.line(root,project,'PARA 소속',subtle=True)
+                if not self.browser.hierarchy_parents(pid):
+                    self.line(root,project,'PARA 소속',subtle=True)
                 overflow=self.add_topics(project,center,OVERVIEW_TOPICS,summary=True) or overflow
+        for edge in self.browser.structure_edges():
+            left,right=('space',edge['parent_id']),('space',edge['child_id'])
+            if left in self.nodes and right in self.nodes:
+                label={'project_child':'소프로젝트','resource_parent':'관련 상위 주제','resource_reference':'관련 Resource'}[edge['relation']]
+                self.line(left,right,label,color='#9db5ac')
         self.add_shared_links(projects)
         if scope is None and (pending:=self.browser.pending_count()):
             self.dot(('pending',),'연결 대기',(0,-88),'#a59da9',9,pending)
@@ -550,7 +563,8 @@ class ParaGraph(QWidget):
 
     @staticmethod
     def tree_key(item):
-        return tuple(item.data(0,Qt.ItemDataRole.UserRole)) if item else None
+        value=item.data(0,Qt.ItemDataRole.UserRole) if item else None
+        return tuple(value) if value is not None else None
 
     def populate_tree(self,item):
         if item.data(0,Qt.ItemDataRole.UserRole+1):return
@@ -559,12 +573,18 @@ class ParaGraph(QWidget):
         if key[0]=='kind':
             self.tree_page(item,key,'spaces')
         else:
-            if key[0]=='space':self.tree_page(item,key,'topics')
+            if key[0]=='space':
+                self.tree_page(item,key,'children')
+                self.tree_page(item,key,'topics')
             self.tree_page(item,key,'records')
 
     def tree_page(self,item,key,section,offset=0):
         if section=='spaces':
             rows=self.browser.spaces(key[1],PAGE_SIZE+1,offset)
+            for row in rows[:PAGE_SIZE]:
+                self.tree_row(item,('space',row['id']),row['name'],row['total'],branch=True)
+        elif section=='children':
+            rows=self.browser.hierarchy_children(key[1],PAGE_SIZE+1,offset)
             for row in rows[:PAGE_SIZE]:
                 self.tree_row(item,('space',row['id']),row['name'],row['total'],branch=True)
         elif section=='topics':
@@ -581,10 +601,10 @@ class ParaGraph(QWidget):
                 if relative:
                     child.setToolTip(0,row['title']+'\n'+relative)
                     if '/' in relative:child.setText(2,relative.rsplit('/',1)[0])
-        if not rows and not item.childCount():
+        if not rows and not item.childCount() and section not in ('children','topics'):
             self.tree_row(item,('empty',),'표시할 항목 없음')
         if len(rows)>PAGE_SIZE:
-            label={'spaces':'프로젝트 더 보기','topics':'소프로젝트 더 보기','records':'파일 더 보기'}[section]
+            label={'spaces':'프로젝트 더 보기','children':'하위 공간 더 보기','topics':'소주제 더 보기','records':'파일 더 보기'}[section]
             self.tree_row(item,('more',section,offset+PAGE_SIZE),label)
 
     def activate_tree_item(self,item,column):
@@ -609,7 +629,7 @@ class ParaGraph(QWidget):
         parent=self.tree.invisibleRootItem()
         branch=None
         for key in self.trail(self.scope):
-            section={'kind':None,'space':'spaces','topic':'topics','pending':None}[key[0]]
+            section={'kind':None,'space':'children' if self.tree_key(parent) and self.tree_key(parent)[0]=='space' else 'spaces','topic':'topics','pending':None}[key[0]]
             while True:
                 children=[parent.child(i) for i in range(parent.childCount())]
                 branch=next((child for child in children if self.tree_key(child)==key),None)

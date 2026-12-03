@@ -124,21 +124,43 @@ class ParaBrowser:
         slots=','.join('?' for _ in record_ids)
         return dict(self.db.execute(f"SELECT id,title FROM record WHERE id IN ({slots})",tuple(record_ids)))
 
+    def structure_edges(self):
+        return self.db.execute('SELECT parent_id,child_id,relation,reason FROM pc_para_edge ORDER BY relation,parent_id,child_id').fetchall()
+
+    def hierarchy_parents(self, space_id):
+        return self.db.execute("""SELECT p.id,p.name FROM pc_para_edge e JOIN para_space p ON p.id=e.parent_id
+            WHERE e.child_id=? AND e.relation IN ('project_child','resource_parent')
+            AND (CASE WHEN p.kind='Project' AND p.state='closed' THEN 'Archive' ELSE p.kind END)=?
+            ORDER BY p.name,p.id""", (space_id,self.kind(space_id))).fetchall()
+
+    def hierarchy_children(self, space_id, limit, offset=0):
+        return self.db.execute(f"""SELECT p.id,p.name,(SELECT COUNT(*) FROM para_link l JOIN record r ON r.id=l.record_id
+            WHERE l.para_space_id=p.id AND l.state IN {ACTIVE} AND r.state<>'hidden') AS total
+            FROM pc_para_edge e JOIN para_space p ON p.id=e.child_id WHERE e.parent_id=?
+            AND e.relation IN ('project_child','resource_parent')
+            AND (CASE WHEN p.kind='Project' AND p.state='closed' THEN 'Archive' ELSE p.kind END)=?
+            ORDER BY p.name,p.id LIMIT ? OFFSET ?""", (space_id,self.kind(space_id),limit,offset)).fetchall()
+
     def spaces(self, kind, limit, offset=0):
         return self.db.execute(f"""
             SELECT p.id,p.name,(
                 SELECT COUNT(*) FROM para_link l JOIN record r ON r.id=l.record_id
                 WHERE l.para_space_id=p.id AND l.state IN {ACTIVE} AND r.state<>'hidden'
             ) AS total
-            FROM para_space p WHERE p.kind=? ORDER BY p.name,p.id LIMIT ? OFFSET ?
+            FROM para_space p WHERE (CASE WHEN p.kind='Project' AND p.state='closed' THEN 'Archive' ELSE p.kind END)=?
+            AND NOT EXISTS (SELECT 1 FROM pc_para_edge e JOIN para_space parent ON parent.id=e.parent_id
+              WHERE e.child_id=p.id AND e.relation IN ('project_child','resource_parent')
+              AND (CASE WHEN parent.kind='Project' AND parent.state='closed' THEN 'Archive' ELSE parent.kind END)=
+                  (CASE WHEN p.kind='Project' AND p.state='closed' THEN 'Archive' ELSE p.kind END))
+            ORDER BY p.name,p.id LIMIT ? OFFSET ?
         """, (kind, limit, offset)).fetchall()
 
     def graph_spaces(self, kind):
-        return self.db.execute('SELECT id,name FROM para_space WHERE kind=? ORDER BY name,id',
+        return self.db.execute("SELECT id,name FROM para_space WHERE (CASE WHEN kind='Project' AND state='closed' THEN 'Archive' ELSE kind END)=? ORDER BY name,id",
                                (kind,)).fetchall()
 
     def kind(self, space_id):
-        row = self.db.execute('SELECT kind FROM para_space WHERE id=?', (space_id,)).fetchone()
+        row = self.db.execute("SELECT CASE WHEN kind='Project' AND state='closed' THEN 'Archive' ELSE kind END FROM para_space WHERE id=?", (space_id,)).fetchone()
         return row[0] if row else None
 
     def topics(self, space_id, limit, offset=0):

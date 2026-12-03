@@ -282,7 +282,7 @@ class Window(QMainWindow):
         if not idle:
             QTimer.singleShot(0,self.startup if login_capture or first or unfinished else self.resume_pending)
             if review and review[0]=='review' and not (login_capture or first):
-                QTimer.singleShot(100,self.show_first_use)
+                QTimer.singleShot(100,lambda: None if self._closed else self.show_first_use())
 
     def resume_first_use(self):
         if self._closed:
@@ -730,13 +730,13 @@ class Window(QMainWindow):
                     self.lib.db.execute("INSERT OR REPLACE INTO pc_setting VALUES ('first_use_stage','review')")
                 self.first_use_resume.setText('첫 자료 정리 계속하기')
                 self.first_use_resume.show()
-                QTimer.singleShot(200,self.show_first_use)
+                QTimer.singleShot(200,lambda: None if self._closed else self.show_first_use())
             if message.startswith('실패:'):
                 QMessageBox.warning(self,'자료 수집 실패',
                     message+'\n\n완료한 묶음은 유지됩니다. 문제를 해결한 뒤 첫 자료 수집 계속하기를 누르세요. '
                     '자세한 오류는 Library의 logs/capture_errors.log에 저장했습니다.')
         elif task_tag in ('first_use_ai','first_use_placement'):
-            QTimer.singleShot(200,self.show_first_use)
+            QTimer.singleShot(200,lambda: None if self._closed else self.show_first_use())
     def startup(self):
         if self._closed:
             return
