@@ -229,9 +229,14 @@ class ManagedWorkspace:
                                 (now(), row['id']))
 
     def _confirm_link(self, row):
-        self.db.execute("UPDATE para_link SET state='rejected' WHERE record_id=? "
-                        "AND state='proposed' AND para_space_id<>?",
-                        (row['record_id'], row['para_space_id']))
+        # Choosing the physical home resolves competing primary proposals, not
+        # shared Resource references (which have an independent logical role).
+        target=self.db.execute("SELECT kind FROM para_space WHERE id=?",(row['para_space_id'],)).fetchone()
+        if target and target['kind']!='Recource':
+            self.db.execute("UPDATE para_link SET state='rejected' WHERE record_id=? "
+                            "AND state='proposed' AND para_space_id<>? AND para_space_id IN "
+                            "(SELECT id FROM para_space WHERE kind<>'Recource')",
+                            (row['record_id'], row['para_space_id']))
         self.db.execute('INSERT INTO para_link(id,record_id,para_space_id,reason,state,created_by) '
                         "VALUES (?,?,?,'검토한 실제 파일 위치','confirmed','user') "
                         "ON CONFLICT(record_id,para_space_id) DO UPDATE SET state='confirmed',"
