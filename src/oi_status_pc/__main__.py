@@ -87,6 +87,7 @@ class Window(QMainWindow):
         settings.addAction('활동 폴더 추천', self.recommend_source)
         settings.addAction('수집 제외 폴더 관리', self.manage_capture_exclusions)
         settings.addAction('첫 자료 정리 다시 보기', self.show_first_use)
+        settings.addAction('기존 Library PARA 다시 제안받기', self.resort_library)
         settings.addAction('Project 작업 공간', self.show_project_management)
         settings.addAction('새 작업 빠른 시작  Ctrl+Shift+P', self.show_quick_start)
         settings.addAction('PARA 작업 공간에 자료 배치', self.review_managed_workspace)
@@ -286,7 +287,9 @@ class Window(QMainWindow):
         unfinished=bool(self.lib.db.execute("SELECT 1 FROM pc_initial_collection WHERE state='planned' LIMIT 1").fetchone())
         if first or unfinished:
             self.first_use_resume.setText('첫 자료 수집 계속하기')
-        self.first_use_resume.setVisible(first or unfinished or bool(review and review[0]=='review'))
+        from .first_sort_hierarchy import current
+        pending_sort=current(self.lib.db)
+        self.first_use_resume.setVisible(first or unfinished or bool(review and review[0]=='review') or bool(pending_sort))
         if not idle:
             QTimer.singleShot(0,self.startup if login_capture or first or unfinished else self.resume_pending)
             if review and review[0]=='review' and not (login_capture or first):
@@ -305,6 +308,11 @@ class Window(QMainWindow):
     def show_first_use(self):
         """Keep the first collection's review and next action in one place."""
         if self._closed:
+            return
+        from .first_sort_hierarchy import current
+        pending_sort=current(self.lib.db)
+        if pending_sort and pending_sort['state']=='review':
+            self.show_sort_review(pending_sort['id'])
             return
         existing=getattr(self,'first_use_dialog',None)
         if existing and existing.isVisible():
@@ -341,7 +349,7 @@ class Window(QMainWindow):
         projects.setAlternatingRowColors(True)
         rows=self.lib.db.execute('''
             SELECT p.id,p.name,p.grouping_criterion,count(DISTINCT l.record_id) AS records
-            FROM para_space p LEFT JOIN para_link l ON l.para_space_id=p.id
+            FROM pc_visible_para_space p LEFT JOIN para_link l ON l.para_space_id=p.id
                 AND l.state IN ('proposed','confirmed')
             WHERE p.kind='Project' AND p.state<>'closed'
             GROUP BY p.id ORDER BY records DESC,p.name
@@ -376,7 +384,8 @@ class Window(QMainWindow):
             layout.addWidget(note)
         actions=QHBoxLayout()
         ai=QPushButton('PARA 연결 정리하기')
-        ai.setEnabled(bool(processable))
+        ai.setEnabled(bool(processable) or bool(pending_sort))
+        if pending_sort:ai.setText('전체 구조 분석 계속하기')
         ai.clicked.connect(lambda:(dialog.close(),self.first_use_ai()))
         actions.addWidget(ai)
         questions=QPushButton('부족한 맥락 답하기')
@@ -396,7 +405,7 @@ class Window(QMainWindow):
         layout.addLayout(actions)
         actions=QHBoxLayout()
         placement=QPushButton('파일 위치 검토·배치')
-        placement.setEnabled(bool(total))
+        placement.setEnabled(bool(total) and not pending_sort)
         placement.clicked.connect(lambda:(dialog.close(),self.review_managed_workspace()))
         actions.addWidget(placement)
         start=QPushButton('Project 이어가기 또는 새로 시작')
@@ -419,7 +428,8 @@ class Window(QMainWindow):
         self.switch_view()
 
     def project_workspace_selected(self,*args):
-        if self.project_dialog.project_id and self.lib.db.execute("SELECT 1 FROM pc_setting WHERE key='first_use_stage' AND value='review'").fetchone():
+        from .first_sort_hierarchy import current
+        if self.project_dialog.project_id and not current(self.lib.db) and self.lib.db.execute("SELECT 1 FROM pc_setting WHERE key='first_use_stage' AND value='review'").fetchone():
             with self.lib.db:self.lib.db.execute("UPDATE pc_setting SET value='complete' WHERE key='first_use_stage'")
             self.first_use_resume.hide()
 
@@ -475,6 +485,41 @@ class Window(QMainWindow):
         self._legacy_recent=True
         self.switch_view()
 
+    def show_sort_review(self,run_id):
+        from .first_sort_review import FirstSortReview
+        old=getattr(self,'hierarchy_review_dialog',None)
+        if old and old.isVisible():old.raise_();return
+        dialog=FirstSortReview(self.lib,run_id,self)
+        self.hierarchy_review_dialog=dialog
+        self.first_use_resume.show()
+        def finished(_code):
+            self.refresh_spaces()
+            self.project_dialog.reload_projects(self.project_dialog.project_id)
+            if dialog.published:
+                with self.lib.db:self.lib.db.execute("INSERT OR REPLACE INTO pc_setting VALUES ('first_use_stage','review')")
+                QTimer.singleShot(0,lambda:None if self._closed else self.show_first_use())
+        dialog.finished.connect(finished);dialog.show()
+
+    def resort_library(self):
+        if self.capture_only:return
+        from .first_sort_hierarchy import current,captured
+        active=current(self.lib.db)
+        if active:
+            if active['state']=='review':self.show_sort_review(active['id'])
+            else:self.first_use_ai()
+            return
+        if not captured(self.lib.db):
+            QMessageBox.information(self,'다시 정리','먼저 자료를 수집하세요.');return
+        if QMessageBox.question(self,'기존 Library 다시 분석','이미 수집해 둔 전체 자료와 허용된 내용을 Codex로 다시 분류합니다. 원본은 이동하지 않고 확정 연결도 그대로 둡니다. 진행할까요?')!=QMessageBox.StandardButton.Yes:return
+        self.start_hierarchy_resort()
+
+    def start_hierarchy_resort(self):
+        def action(lib):
+            from .first_sort_hierarchy import run,captured
+            message,_complete=run(lib,captured(lib.db),mode='resort',progress=lambda done,total,stage:self.worker.progress.emit({'phase':'analyzing','done':done,'total':total,'stage':stage}))
+            return message
+        self.run_task(action,self.show_collection_progress,task_tag='first_use_ai')
+
     def first_use_ai(self):
         if self.capture_only:
             self.statusBar().showMessage('수집 전용 실행에서는 AI 정리를 시작하지 않습니다.')
@@ -484,6 +529,11 @@ class Window(QMainWindow):
                 '캡처한 파일 내용과 이미지를 Codex에 전달해 기록과 PARA 연결을 제안할까요?'
         )!=QMessageBox.StandardButton.Yes:
             return
+        from .first_sort_hierarchy import current
+        active=current(self.lib.db)
+        if active:
+            if active['state']=='review':self.show_sort_review(active['id']);return
+            if active['mode']=='resort':self.start_hierarchy_resort();return
         self.run_task(lambda lib:process_pending(
             lib,retry_failed=True,progress=lambda done,total,stage:
                 self.worker.progress.emit({'phase':'analyzing','done':done,'total':total,'stage':stage})
@@ -790,7 +840,11 @@ class Window(QMainWindow):
                 QMessageBox.warning(self,'자료 수집 실패',
                     message+'\n\n완료한 묶음은 유지됩니다. 문제를 해결한 뒤 첫 자료 수집 계속하기를 누르세요. '
                     '자세한 오류는 Library의 logs/capture_errors.log에 저장했습니다.')
-        elif task_tag in ('first_use_ai','first_use_placement'):
+        from .first_sort_hierarchy import current
+        staged=current(self.lib.db)
+        if staged:
+            self.first_use_resume.setText('첫 자료 정리 계속하기');self.first_use_resume.show()
+        if task_tag in ('first_use_ai','first_use_placement'):
             QTimer.singleShot(200,lambda: None if self._closed else self.show_first_use())
     def startup(self):
         if self._closed:
@@ -820,6 +874,12 @@ class Window(QMainWindow):
         if not self.auto_consent():
             return
         from .first_sort import waiting
+        from .first_sort_hierarchy import current
+        pending_sort=current(self.lib.db)
+        if pending_sort and pending_sort['state']=='review':
+            self.first_use_resume.show()
+            return
+        if pending_sort and pending_sort['mode']=='resort':return
         if (self.lib.db.execute("SELECT 1 FROM pc_pending WHERE state='pending' LIMIT 1").fetchone()
                 or waiting(self.lib.db).fetchone() or candidates(self.lib)):
             self.run_task(process_pending)
@@ -856,7 +916,12 @@ class Window(QMainWindow):
                 dialog.setWindowTitle('AI 자료 정리')
                 dialog.setMinimumDuration(0)
                 self.collection_progress=dialog
-            if state.get('stage')=='first_para':
+            if state.get('stage')=='first_candidates':
+                dialog.setRange(0,max(1,total));dialog.setValue(done)
+                dialog.setLabelText(f'전체 작업의 상위 목표 후보를 찾고 있습니다 · {done}/{total}개 목록')
+            elif state.get('stage')=='first_reconcile':
+                dialog.setRange(0,0);dialog.setLabelText('여러 묶음에서 발견한 상위 목표를 비교하고 있습니다…')
+            elif state.get('stage')=='first_para':
                 dialog.setRange(0,max(1,total))
                 dialog.setValue(done)
                 dialog.setLabelText(f'첫 자료의 PARA 연결을 정리하고 있습니다 · {done}/{total}개 검토')
@@ -1480,6 +1545,10 @@ class Window(QMainWindow):
             else:QMessageBox.information(self,'원본 위치 변경','원래 위치에 파일이 없습니다. 저장된 커밋의 파일은 보관되어 있습니다.')
 
     def review_managed_workspace(self):
+        from .first_sort_hierarchy import current
+        staged=current(self.lib.db)
+        if staged:
+            self.show_first_use();return
         from .managed_workspace import ManagedWorkspace
 
         manager=ManagedWorkspace(self.lib)

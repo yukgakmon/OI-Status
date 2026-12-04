@@ -24,7 +24,7 @@ class ProjectManagement:
         self.work = WorkRecords(library)
 
     def projects(self):
-        return self.db.execute("SELECT id,name,kind,grouping_criterion FROM para_space "
+        return self.db.execute("SELECT id,name,kind,grouping_criterion FROM pc_visible_para_space "
                                "WHERE kind='Project' AND state<>'closed' ORDER BY name").fetchall()
 
     def daily_area_id(self):

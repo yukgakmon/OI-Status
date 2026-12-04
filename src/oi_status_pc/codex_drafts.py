@@ -232,10 +232,17 @@ def process_pending(lib, batch_size=None, generate_fn=None, retry_failed=False, 
     if generate_fn is None:
         from . import first_sort
 
+        from .first_sort_hierarchy import current
+        staged=current(lib.db)
+        if staged and staged['mode']=='initial' and staged['state']=='review':
+            return '첫 PARA 구조 제안을 먼저 검토하세요.'
         baseline = first_sort.waiting(lib.db).fetchall()
         if baseline:
             first_message, complete = first_sort.process(lib, baseline, progress=progress)
             if not complete:
+                return first_message
+            staged=current(lib.db)
+            if staged and staged['state']=='review':
                 return first_message
         generate_fn = generate
         states = "('pending','failed','policy_skipped')" if retry_failed else "('pending')"

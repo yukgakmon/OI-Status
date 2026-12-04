@@ -106,6 +106,8 @@ class ManagedWorkspace:
 
     def plan(self, workspace_path, decisions):
         """Save reviewed (captured path, PARA id or None, move/copy) decisions."""
+        if self.db.execute("SELECT 1 FROM pc_first_sort_run WHERE mode='initial' AND state IN ('inventory','classify','reconcile','review') LIMIT 1").fetchone():
+            raise ValueError('첫 자료 구조 검토를 마친 뒤 실제 파일 위치를 정하세요.')
         if self.db.execute("SELECT 1 FROM pc_initial_collection WHERE state='planned' LIMIT 1").fetchone():
             raise ValueError('첫 수집이 끝난 뒤 실제 파일 위치를 정하세요.')
         workspace = self._workspace_root(workspace_path)

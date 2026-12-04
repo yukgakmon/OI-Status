@@ -60,7 +60,7 @@ def waiting(db):
     """)
 
 
-def plan(lib, records):
+def plan(lib, records, *, replan=False, fallback_out=None):
     policy = CapturedInputPolicy(lib.db)
     scopes = defaultdict(list)
     local = defaultdict(list)
@@ -72,7 +72,7 @@ def plan(lib, records):
         WHERE p.state IN ('initial_linked','initial_review')
     """):
         decision = policy.decision(rid, json.loads(raw_source))
-        if decision['ai_input_action'] in VISIBLE:
+        if not replan and decision['ai_input_action'] in VISIBLE:
             path = PurePosixPath(decision['relative_path'])
             finished_folders.add((decision['root_id'], path.parent.as_posix()))
             finished_scopes.add(policy.scope(decision))
@@ -146,6 +146,27 @@ def plan(lib, records):
         results.append(Batch(entries, associates, folder_sizes, summaries, inherited_from))
     remainder = [entry for entries in local.values() for entry in entries]
     remainder.extend(entry for entries in generated.values() for entry in entries)
+    if fallback_out is not None:
+        # A large folder or generated Unity/VS scope may span several AI batches.
+        # Store neighborhood once per scope, not one repeated list per cache file.
+        visible_by_folder=defaultdict(list)
+        for entries in scopes.values():
+            for entry in entries:visible_by_folder[entry.folder].append(entry.id)
+        grouped=defaultdict(list); neighbors={}
+        for entry in remainder:
+            if entry.action not in ('local_only','summary_only'):continue
+            scope=entry_scopes[entry.id]
+            if entry.action=='summary_only' and scope in known_scopes:
+                if scope in finished_scopes:continue
+                key=('scope',scope); ids=neighbors.get(key)
+                if ids is None:ids=[e.id for e in scopes.get(scope,())]
+            else:
+                if entry.folder in finished_folders:continue
+                key=('folder',entry.folder); ids=visible_by_folder.get(entry.folder,[])
+            if ids:
+                grouped[key].append(entry.id)
+                neighbors[key]=ids
+        fallback_out.extend(dict(local=ids,neighbors=neighbors[key]) for key,ids in grouped.items())
     return results, remainder
 
 
@@ -193,6 +214,26 @@ _group_schema = ADAPTIVE_SCHEMA['properties']['groups']['items']
 _group_schema['required'].append('content_ids')
 _group_schema['properties']['content_ids'] = {'type': 'array', 'items': {'type': 'string'}}
 
+
+HIERARCHY_SCHEMA = deepcopy(ADAPTIVE_SCHEMA)
+hg=HIERARCHY_SCHEMA['properties']['groups']['items']
+for key in ('candidate_id','child_name','child_goal','independent_goal'):
+    hg['required'].append(key)
+    hg['properties'][key]={'type':'string'}
+HIERARCHY_SCHEMA['required'].append('resources')
+HIERARCHY_SCHEMA['properties']['resources']={'type':'array','items':{'type':'object','additionalProperties':False,
+    'required':['record_id','topic','entry_key','kind','body','basis','parent_topics'],
+    'properties':{**{k:{'type':'string'} for k in ('record_id','topic','entry_key','kind','body','basis')},'parent_topics':{'type':'array','items':{'type':'string'}}}}}
+HIERARCHY_INSTRUCTIONS = '''
+상위 목표 후보(upper_candidates)는 전체 폴더 목록의 검토에서 얻었다. 후보 ID와 목표·포함/제외 근거를 먼저 비교하라.
+Project 그룹은 기존 상위 후보 candidate_id를 선택하고 child_name/child_goal은 독립적으로 진행되는 하위 목표일 때만 입력한다. 일반 파일 묶음은 child_name 대신 topic을 활용한다.
+기존 후보에 해당하지 않는 독립 Project라면 candidate_id를 비우고 name과 independent_goal에 후보와 다른 목표·산출물의 근거를 적는다.
+Project의 새 후보는 여기서 확정되지 않는다. 다른 묶음과 전체 검토 후 확정한다. 후보 명칭만 비슷하다고 합치지 않는다.
+Area/Resource/Archive는 해당 kind를 사용하되 Archive는 종료를 단정하지 말고 검토 대상으로 남긴다. 기존 ID를 사용할 때는 제공된 ID만 반환한다.
+resources에는 재사용 가치가 명확한 자료·지식만 선택한다. 자료의 Project 소속과 별도로 연결할 수 있다. 모든 파일을 넣지 않는다.
+각 항목 record_id,topic,entry_key,kind(reference 또는 learning),body,basis(metadata 또는 content),parent_topics(관련 상위 지식 주제 이름 배열, 없으면 빈 배열). 같은 주제는 하나만 만들고 복수 상위 Resource와 연결할 수 있다.
+metadata는 reference만 허용하며 본문 미확인이다. learning은 실제 성공한 본문/MCP 페이지 조회 근거만 사용한다. 없다면 빈 배열. 추가 파일을 읽기 위한 별도 요청은 하지 않는다.
+'''
 
 def validate_content_evidence(result, batch, calls):
     """A content claim must have a successful matching body or visual read."""
@@ -317,7 +358,7 @@ def payload(lib, batch):
             }
         folders[entry.folder]['files'].append([entry.id, entry.file, entry.action, entry.modified_date])
     spaces = [dict(row) for row in lib.db.execute("""
-        SELECT id,name,kind FROM para_space WHERE state<>'closed'
+        SELECT id,name,kind FROM pc_visible_para_space WHERE state<>'closed'
         ORDER BY name,id
     """)]
     terms = {part.casefold() for folder in folders.values()
@@ -350,6 +391,8 @@ def request(lib, batch, data, *, fixed=False, report_path=None, required_ids=())
     cli = resolve_codex()
     model = os.environ.get('OI_CODEX_MODEL', 'gpt-5.6-sol')
     instructions = INSTRUCTIONS if fixed else ADAPTIVE_INSTRUCTIONS.format(credits=READ_CREDITS)
+    hierarchical='upper_candidates' in data and not fixed
+    if hierarchical: instructions+=HIERARCHY_INSTRUCTIONS
     required = set(required_ids)
     if not required <= {entry.id for entry in batch.entries if entry.action == 'content_on_demand'}:
         raise ValueError('필수 근거는 현재 묶음의 본문 조회 허용 자료만 지정할 수 있습니다.')
@@ -379,7 +422,7 @@ def request(lib, batch, data, *, fixed=False, report_path=None, required_ids=())
         fail('cli_unavailable', 'Codex CLI 실행 파일을 찾지 못했습니다.')
     with tempfile.TemporaryDirectory() as temp:
         base = Path(temp)
-        save(base / 'schema.json', SCHEMA if fixed else ADAPTIVE_SCHEMA)
+        save(base / 'schema.json', HIERARCHY_SCHEMA if hierarchical else SCHEMA if fixed else ADAPTIVE_SCHEMA)
         trace_path = base / 'mcp-trace.jsonl'
         args = ['-m', 'oi_status_pc.mcp_server', '--library', str(lib.home), '--trace-file', str(trace_path),
                 *(['--evidence-budget', str(FIXED_EVIDENCE_LIMIT)] if fixed else
@@ -433,6 +476,7 @@ def request(lib, batch, data, *, fixed=False, report_path=None, required_ids=())
                 hold_unread_evidence(result, data, unread)
             if not fixed:
                 validate_content_evidence(result, batch, calls)
+            if hierarchical: result['_verified_content_ids']=sorted(read_content_ids(batch,calls))
         except (OSError, ValueError, KeyError, TypeError):
             fail('response_invalid', '첫 정리 응답 또는 본문 근거가 유효하지 않습니다.',
                  diagnostics=diagnostics)
@@ -534,7 +578,7 @@ def mark_reviewed(lib, entries, linked=()):
                         for entry in entries))
 
 
-def process(lib, records, progress=None, request_fn=request):
+def process_legacy(lib, records, progress=None, request_fn=request):
     batches, remainder = plan(lib, records)
     done = linked = 0
     total = sum(len(batch.entries) + len(batch.local_entries) for batch in batches) + len(remainder)
@@ -559,3 +603,11 @@ def process(lib, records, progress=None, request_fn=request):
     if progress and remainder:
         progress(total, total, 'first_para')
     return f'첫 PARA 연결 {linked}개 제안 · {total}개 검토', True
+
+
+def process(lib, records, progress=None, request_fn=None, **kwargs):
+    """Production uses saved hierarchy proposals; explicit legacy test calls remain reproducible."""
+    if request_fn is not None and not kwargs:
+        return process_legacy(lib,records,progress,request_fn)
+    from .first_sort_hierarchy import run
+    return run(lib,records,progress=progress,request_fn=request_fn or request,**kwargs)

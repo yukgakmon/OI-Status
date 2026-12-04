@@ -147,7 +147,7 @@ class ParaBrowser:
                 SELECT COUNT(*) FROM para_link l JOIN record r ON r.id=l.record_id
                 WHERE l.para_space_id=p.id AND l.state IN {ACTIVE} AND r.state<>'hidden'
             ) AS total
-            FROM para_space p WHERE (CASE WHEN p.kind='Project' AND p.state='closed' THEN 'Archive' ELSE p.kind END)=?
+            FROM pc_visible_para_space p WHERE (CASE WHEN p.kind='Project' AND p.state='closed' THEN 'Archive' ELSE p.kind END)=?
             AND NOT EXISTS (SELECT 1 FROM pc_para_edge e JOIN para_space parent ON parent.id=e.parent_id
               WHERE e.child_id=p.id AND e.relation IN ('project_child','resource_parent')
               AND (CASE WHEN parent.kind='Project' AND parent.state='closed' THEN 'Archive' ELSE parent.kind END)=
@@ -156,7 +156,7 @@ class ParaBrowser:
         """, (kind, limit, offset)).fetchall()
 
     def graph_spaces(self, kind):
-        return self.db.execute("SELECT id,name FROM para_space WHERE (CASE WHEN kind='Project' AND state='closed' THEN 'Archive' ELSE kind END)=? ORDER BY name,id",
+        return self.db.execute("SELECT id,name FROM pc_visible_para_space WHERE (CASE WHEN kind='Project' AND state='closed' THEN 'Archive' ELSE kind END)=? ORDER BY name,id",
                                (kind,)).fetchall()
 
     def kind(self, space_id):

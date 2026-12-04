@@ -1,5 +1,6 @@
 """Selective, versioned personal Resource wiki backed by captured evidence."""
 import hashlib
+from contextlib import nullcontext
 import os
 import sqlite3
 import subprocess
@@ -30,15 +31,15 @@ class ResourceWiki:
         self.db.execute('INSERT OR IGNORE INTO pc_resource_wiki VALUES (?,0,?,?)',(resource_id,stamp,stamp))
         return row
 
-    def topic(self, name, topic_key=None, parents=(), *, created_by="user"):
+    def topic(self, name, topic_key=None, parents=(), *, created_by="user", state="active", transaction=True):
         """Reuse one ID across parents. Homonyms may use explicit distinct topic keys."""
         name=name.strip(); key=normalized(topic_key or name)
-        if created_by not in ('user','ai'): raise ValueError('Invalid Resource creator')
+        if created_by not in ('user','ai') or state not in ('active','proposed'): raise ValueError('Invalid Resource creator/state')
         if not name or not key or len(name)>120 or len(key)>180:
             raise ValueError('Resource 주제 이름을 확인하세요.')
         if '/' in name or '\\' in name: raise ValueError('주제 이름에는 경로 구분자를 사용할 수 없습니다.')
         safe_part(name)
-        with self.db:
+        with (self.db if transaction else nullcontext()):
             row=self.db.execute('SELECT resource_id FROM pc_resource_identity WHERE topic_key=?',(key,)).fetchone()
             if row: rid=row[0]
             else:
@@ -47,16 +48,16 @@ class ResourceWiki:
                 if len(old)>1: raise ValueError('동일한 기존 Resource가 둘 이상입니다. 먼저 연결을 검토하세요.')
                 rid=old[0] if old else uid()
                 if not old:
-                    self.db.execute("INSERT INTO para_space(id,kind,name,grouping_criterion,state,created_by) VALUES (?,'Recource',?,?,'active',?)",(rid,name,'재사용할 지식과 경험',created_by))
+                    self.db.execute("INSERT INTO para_space(id,kind,name,grouping_criterion,state,created_by) VALUES (?,'Recource',?,?,?,?)",(rid,name,'재사용할 지식과 경험',state,created_by))
                 self.db.execute('INSERT INTO pc_resource_identity VALUES (?,?)',(rid,key))
             self._ensure(rid)
             for parent in parents:
                 self._edge(parent,rid,'resource_parent','관련 지식 주제')
         return rid
 
-    def _edge(self, parent, child, relation, reason):
+    def _edge(self, parent, child, relation, reason, at=None):
         self.db.execute('''INSERT INTO pc_para_edge(parent_id,child_id,relation,reason,created_at) VALUES (?,?,?,?,?)
-            ON CONFLICT(parent_id,child_id,relation) DO NOTHING''',(parent,child,relation,reason,now()))
+            ON CONFLICT(parent_id,child_id,relation) DO NOTHING''',(parent,child,relation,reason,at or now()))
 
     def _sources(self, record_id, unit_id, context_id):
         """Resolve confirmed origins from DB, never from a model's claimed project name."""
@@ -77,17 +78,22 @@ class ResourceWiki:
         elif context_id: raise ValueError('맥락에는 작업이 필요합니다.')
         return sorted(origins) or [None]
 
-    def contribute(self, resource_id, entry_key, kind, body, *, record_id=None, unit_id=None, context_id=None, author='user', replace=False):
+    def contribute(self, resource_id, entry_key, kind, body, *, record_id=None, unit_id=None, context_id=None, author='user', replace=False, link_state='confirmed', origin_project_ids=(), initial_at=None, transaction=True):
         """Retain every distinct source/version; duplicate processing is a no-op."""
         key=normalized(entry_key); body=body.strip()
         if kind not in ('reference','asset','learning') or not key or not body or len(body)>15000:
             raise ValueError('Resource 항목이 올바르지 않습니다.')
         if author not in ('user','ai_agent','ai_suggestion'): raise ValueError('출처 작성자가 올바르지 않습니다.')
         if kind=='asset' and not record_id: raise ValueError('실제 파일 기록이 필요합니다.')
-        origins=self._sources(record_id,unit_id,context_id)
+        if link_state not in ('confirmed','proposed'):raise ValueError('Invalid Resource link state')
+        origins=set(self._sources(record_id,unit_id,context_id))-{None}
+        for origin in origin_project_ids:
+            if not record_id or not self.db.execute("SELECT 1 FROM para_link l JOIN para_space p ON p.id=l.para_space_id WHERE l.record_id=? AND p.id=? AND p.kind IN ('Project','Area','Archive') AND l.state IN ('proposed','confirmed')",(record_id,origin)).fetchone():raise ValueError('Invalid Resource origin')
+            origins.add(origin)
+        origins=sorted(origins) or [None]
         source_base='|'.join((record_id or '',unit_id or '',context_id or ''))
         stamp=now()
-        with self.db:
+        with (self.db if transaction else nullcontext()):
             self._ensure(resource_id)
             row=self.db.execute('SELECT * FROM pc_resource_entry WHERE resource_id=? AND entry_key=?',(resource_id,key)).fetchone()
             if row and row['kind']==kind and self.db.execute(
@@ -115,9 +121,9 @@ class ResourceWiki:
                 sk=source_base+'|'+(origin or '')
                 if self.db.execute('SELECT 1 FROM pc_resource_evidence WHERE entry_id=? AND source_key=?',(eid,sk)).fetchone(): continue
                 self.db.execute('INSERT INTO pc_resource_evidence VALUES (?,?,?,?,?,?,?,?,?)',(uid(),eid,revision,sk,record_id,unit_id,context_id,origin,stamp)); added+=1
-                if origin: self._edge(origin,resource_id,'resource_reference','재사용 지식의 출처')
+                if origin: self._edge(origin,resource_id,'resource_reference','재사용 지식의 출처',initial_at)
             if record_id:
-                self.db.execute("INSERT INTO para_link(id,record_id,para_space_id,reason,state,created_by) VALUES (?,?,?,?,'confirmed',?) ON CONFLICT(record_id,para_space_id) DO NOTHING",(uid(),record_id,resource_id,'Resource 재사용 근거','user' if author=='user' else 'ai'))
+                self.db.execute("INSERT INTO para_link(id,record_id,para_space_id,reason,state,created_by,history_initial_at) VALUES (?,?,?,?,?,?,?) ON CONFLICT(record_id,para_space_id) DO NOTHING",(uid(),record_id,resource_id,'Resource 재사용 근거',link_state,'user' if author=='user' else 'ai',initial_at))
             if action or added:
                 self.db.execute('INSERT INTO pc_resource_worklog(resource_id,entry_id,action,old_body,new_body,revision,occurred_at) VALUES (?,?,?,?,?,?,?)',(resource_id,eid,action or 'source_added',old_body,body,revision,stamp))
                 self.db.execute('UPDATE pc_resource_wiki SET revision=revision+1,updated_at=? WHERE resource_id=?',(stamp,resource_id))
