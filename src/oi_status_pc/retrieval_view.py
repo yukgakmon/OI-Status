@@ -46,6 +46,7 @@ class RetrievalPanel(QWidget):
         self.turns=QComboBox();self.turns.currentIndexChanged.connect(self.render_result);ll.addWidget(self.turns)
         self.input=QLineEdit();self.input.setPlaceholderText('어떤 자료가 필요한가요?');self.input.returnPressed.connect(self.ask);ll.addWidget(self.input)
         self.send=QPushButton('자료 찾아줘');self.send.clicked.connect(self.ask);ll.addWidget(self.send)
+        self.context_lookup=QPushButton('내 작업 맥락·Resource 찾기');ll.addWidget(self.context_lookup)
         middle=QSplitter(Qt.Orientation.Vertical);split.addWidget(middle)
         self.scene=QGraphicsScene();self.graph=SearchGraph(self.scene);self.graph.setBackgroundBrush(QColor('#202027'));self.graph.setDragMode(QGraphicsView.DragMode.ScrollHandDrag);middle.addWidget(self.graph)
         self.tree=QTreeWidget();self.tree.setHeaderLabels(['이번 요청의 자료','추천 근거']);self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection);middle.addWidget(self.tree)

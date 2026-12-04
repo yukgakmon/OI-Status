@@ -77,7 +77,7 @@ class CaptureRecoveryTests(unittest.TestCase):
             db.close()
             lib = Library(home)
             try:
-                self.assertEqual(lib.db.execute('PRAGMA user_version').fetchone()[0], 12)
+                self.assertEqual(lib.db.execute('PRAGMA user_version').fetchone()[0], 13)
                 self.assertEqual(lib.db.execute("SELECT display_name FROM vault WHERE id='old-vault'").fetchone()[0], '기존 기록')
                 self.assertTrue(lib.db.execute(
                     "SELECT name FROM sqlite_master WHERE name='pc_capture_batch'").fetchone())

@@ -3,28 +3,45 @@
 import json
 from pathlib import Path
 
-from PySide6.QtCore import QDate, Qt, QUrl
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QDate, Qt, QUrl, QStandardPaths, QThread, Signal
+from PySide6.QtGui import QDesktopServices, QFont
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QDateEdit, QDialog, QFileDialog, QFileSystemModel, QHBoxLayout, QInputDialog,
+    QAbstractItemView, QCheckBox, QComboBox, QDateEdit, QDialog, QFileDialog, QFileSystemModel, QHBoxLayout, QInputDialog,
     QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton,
     QSplitter, QStackedWidget, QTabWidget, QTextEdit, QTreeView, QVBoxLayout, QWidget,
 )
 
 from .project_management import ProjectManagement, work_day
+from .project_workspace import ProjectWorkspace, TEMPLATES
+
+
+class ProjectPlanWorker(QThread):
+    result=Signal(object)
+    def __init__(self,payload,parent=None):
+        super().__init__(parent); self.payload=payload
+    def run(self):
+        try:self.result.emit(ProjectWorkspace.ai_plan(self.payload))
+        except Exception as e:self.result.emit(e)
 
 
 class ProjectManagementDialog(QDialog):
-    def __init__(self, library, parent=None, selected_project=None, open_record=None):
+    def __init__(self, library, parent=None, selected_project=None, open_record=None, embedded=False, open_recent=None):
         super().__init__(parent)
         self.service = ProjectManagement(library)
+        self.workspace = ProjectWorkspace(library)
+        if embedded:self.workspace.structure.pause_inactive()
+        self.embedded = embedded
+        self.open_recent = open_recent
+        if embedded: self.setWindowFlags(Qt.WindowType.Widget)
         self.open_record = open_record
         self.project_id = None
         self.journal_id = None
         self.journal_record_ids = []
         self.setWindowTitle('작업 공간 · 일지와 할 일')
+        self.setFont(QFont('Malgun Gothic',10))
+        self.setStyleSheet('QListWidget, QTextEdit {background:#ffffff;border:1px solid #d6d9dc;} QListWidget::item {padding:5px 7px;} QPushButton {padding:5px 8px;} QTabBar::tab {padding:7px 15px;}')
         self.resize(1130, 760)
-        self.setWindowModality(Qt.WindowModality.WindowModal)
+        self.setWindowModality(Qt.WindowModality.NonModal if embedded else Qt.WindowModality.WindowModal)
         outer = QVBoxLayout(self)
         heading = QLabel('전체 흐름을 보거나, 하나의 Project와 일상 Area로 들어가세요.')
         heading.setStyleSheet('font-size:17px;font-weight:600;')
@@ -39,6 +56,9 @@ class ProjectManagementDialog(QDialog):
         new_project = QPushButton('새 Project')
         new_project.clicked.connect(self.create_project)
         left.addWidget(new_project)
+        self.archive_toggle=QCheckBox('보류·종료한 프로젝트 포함')
+        self.archive_toggle.toggled.connect(lambda:self.reload_projects(self.project_id))
+        left.addWidget(self.archive_toggle)
         split.addWidget(sidebar)
         right_side = QWidget()
         right = QVBoxLayout(right_side)
@@ -61,17 +81,27 @@ class ProjectManagementDialog(QDialog):
         self._make_overview()
         self._make_files()
         self._make_tasks_and_journal()
+        self._make_changes()
         self.reload_projects(selected_project)
 
     def _make_home(self):
         home = QWidget()
         layout = QVBoxLayout(home)
-        title = QLabel('모든 공간의 일지와 할 일')
+        title = QLabel('작업 공간 · 오늘 이어갈 일')
         title.setStyleSheet('font-size:21px;font-weight:600;')
         layout.addWidget(title)
         note = QLabel('항목을 누르면 연결된 Project 또는 일상 Area로 이동합니다.')
         note.setWordWrap(True)
         layout.addWidget(note)
+        recent=QHBoxLayout()
+        recent.addWidget(QLabel('최근 작업 변화'))
+        if self.open_recent:
+            button=QPushButton('전체 변화 기록 보기'); button.clicked.connect(self.open_recent); recent.addWidget(button)
+        layout.addLayout(recent)
+        self.home_changes=QListWidget()
+        self.home_changes.setMaximumHeight(115)
+        self.home_changes.itemDoubleClicked.connect(lambda item:self._go_to_space(item.data(Qt.ItemDataRole.UserRole),journal=False))
+        layout.addWidget(self.home_changes)
         layout.addWidget(QLabel('남은 할 일 · 완료한 항목은 아래에 표시'))
         self.all_task_list = QListWidget()
         self.all_task_list.itemClicked.connect(self.open_aggregate_task)
@@ -89,8 +119,12 @@ class ProjectManagementDialog(QDialog):
         self.pages.addWidget(home)
 
     def reload_aggregate(self):
+        self.home_changes.clear()
+        for r in self.service.db.execute("SELECT u.*,p.name FROM pc_work_unit u JOIN para_space p ON p.id=u.project_id WHERE p.state<>'closed' ORDER BY u.observed_at DESC LIMIT 5"):
+            item=QListWidgetItem(r['name']+' · '+r['title']); item.setData(Qt.ItemDataRole.UserRole,r['project_id']); self.home_changes.addItem(item)
         self.all_task_list.clear()
         for row in self.service.all_tasks()[:100]:
+            if row['space_kind']=='Project' and self.workspace.structure.lifecycle(row['project_id'])['status'] in ('completed','abandoned','paused'):continue
             state = '✓ ' if row['state'] == 'done' else '○ '
             item = QListWidgetItem(f"{state}{row['space_name']} · {row['title']}")
             item.setData(Qt.ItemDataRole.UserRole, (row['project_id'], row['id']))
@@ -105,13 +139,17 @@ class ProjectManagementDialog(QDialog):
         if not self.all_journal_list.count():
             self.all_journal_list.addItem('아직 일지가 없어요. 기록이 쌓인 뒤에도 작성할 수 있어요.')
 
-    def _go_to_space(self, space_id):
+    def _go_to_space(self, space_id, journal=True):
         for index in range(self.projects.count()):
             item = self.projects.item(index)
             if item.data(Qt.ItemDataRole.UserRole) == space_id:
                 self.projects.setCurrentRow(index)
                 self.tabs.setCurrentIndex(2)
+                self.change_tabs.setCurrentIndex(1 if journal else 0)
                 return True
+        if space_id and not self.archive_toggle.isChecked():
+            self.archive_toggle.setChecked(True)
+            return self._go_to_space(space_id,journal)
         return False
 
     def open_aggregate_task(self, item):
@@ -147,18 +185,55 @@ class ProjectManagementDialog(QDialog):
             self.new_journal()
 
     def _make_overview(self):
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.addWidget(QLabel('이 Project에 연결된 기록 · 최근 순서'))
-        self.records = QListWidget()
-        self.records.itemDoubleClicked.connect(self.show_record)
-        layout.addWidget(self.records, 1)
-        open_button = QPushButton('선택한 기록 보기')
-        open_button.clicked.connect(self.show_record)
-        layout.addWidget(open_button)
-        self.tabs.addTab(page, '연결된 기록')
+        page=QWidget(); layout=QVBoxLayout(page)
+        row=QHBoxLayout()
+        self.confirm_start=QPushButton('목표 확인·수정'); self.confirm_start.clicked.connect(self.confirm_existing); row.addWidget(self.confirm_start)
+        self.new_child=QPushButton('소프로젝트 시작'); self.new_child.clicked.connect(lambda:self.create_project(parent_id=self.project_id)); row.addWidget(self.new_child)
+        self.finish_button=QPushButton('종료·보류'); self.finish_button.clicked.connect(self.finish_project); row.addWidget(self.finish_button)
+        layout.addLayout(row)
+        self.progress_hint=QLabel(); self.progress_hint.setWordWrap(True); layout.addWidget(self.progress_hint)
+        self.child_list=QListWidget(); self.child_list.setMaximumHeight(100)
+        self.child_list.itemDoubleClicked.connect(lambda i:self._go_to_space(i.data(Qt.ItemDataRole.UserRole),journal=False))
+        layout.addWidget(self.child_list)
+        layout.addWidget(QLabel('지금 해야 할 일'))
+        self.progress_tasks=QListWidget(); self.progress_tasks.setMaximumHeight(180); self.progress_tasks.itemChanged.connect(self.progress_task_changed); layout.addWidget(self.progress_tasks)
+        task_row=QHBoxLayout(); self.quick_task=QLineEdit(); self.quick_task.setPlaceholderText('다음에 할 일'); self.quick_task.returnPressed.connect(self.add_progress_task); task_row.addWidget(self.quick_task)
+        button=QPushButton('추가'); button.clicked.connect(self.add_progress_task); task_row.addWidget(button); layout.addLayout(task_row)
+        self.latest_change=QLabel(); self.latest_change.setWordWrap(True); layout.addWidget(self.latest_change)
+        self.recent_feedback=QLabel(); self.recent_feedback.setWordWrap(True); layout.addWidget(self.recent_feedback)
+        self.progress_modules=QLabel(); self.progress_modules.setWordWrap(True); layout.addWidget(self.progress_modules)
+        self.metrics=QListWidget(); self.metrics.setMaximumHeight(95); layout.addWidget(self.metrics)
+        row=QHBoxLayout()
+        self.measure_button=QPushButton('실제 결과 입력'); self.measure_button.clicked.connect(self.add_measurement); row.addWidget(self.measure_button)
+        self.feedback_button=QPushButton('피드백·생각 남기기'); self.feedback_button.clicked.connect(lambda:self.add_context()); row.addWidget(self.feedback_button)
+        self.review_button=QPushButton('오늘 작업 정리'); self.review_button.clicked.connect(self.review_work); row.addWidget(self.review_button)
+        layout.addLayout(row)
+        self.supporter=QWidget(); support=QVBoxLayout(self.supporter); support.setContentsMargins(0,0,0,0)
+        self.question=QLabel(); self.question.setWordWrap(True); support.addWidget(self.question)
+        row=QHBoxLayout(); self.response=QLineEdit(); self.response.setPlaceholderText('필요할 때 짧게 답해주세요'); row.addWidget(self.response)
+        button=QPushButton('답변'); button.clicked.connect(self.answer_supporter); row.addWidget(button)
+        button=QPushButton('건너뛰기'); button.clicked.connect(self.skip_supporter); row.addWidget(button); support.addLayout(row)
+        layout.addWidget(self.supporter); self.supporter.hide(); layout.addStretch(1)
+        self.tabs.addTab(page,'진행 상황')
+
+    def _make_changes(self):
+        self.change_tabs=QTabWidget()
+        page=QWidget(); layout=QVBoxLayout(page)
+        self.units=QListWidget(); self.units.currentItemChanged.connect(self.show_unit); layout.addWidget(self.units,1)
+        self.unit_detail=QTextEdit(); self.unit_detail.setReadOnly(True); layout.addWidget(self.unit_detail,1)
+        row=QHBoxLayout()
+        open_button=QPushButton('원본·버전 비교'); open_button.clicked.connect(self.open_unit_records); row.addWidget(open_button)
+        self.context_button=QPushButton('선택 작업에 맥락 보완'); self.context_button.clicked.connect(lambda:self.add_context(self.selected_unit())); row.addWidget(self.context_button)
+        resource=QPushButton('배운 점을 Resource에 남기기'); resource.clicked.connect(self.save_unit_learning); row.addWidget(resource)
+        layout.addLayout(row)
+        self.records=QListWidget(); self.records.setMaximumHeight(100); self.records.itemDoubleClicked.connect(self.show_record)
+        layout.addWidget(QLabel('연결된 자료 · 최초 수집 포함')); layout.addWidget(self.records)
+        self.change_tabs.addTab(page,'작업 타임라인')
+        self.change_tabs.addTab(self.journal_page,'일지 · 할 일')
+        self.tabs.addTab(self.change_tabs,'변화 기록')
 
     def _make_files(self):
+
         page = QWidget()
         layout = QVBoxLayout(page)
         self.path_label = QLabel()
@@ -183,7 +258,13 @@ class ProjectManagementDialog(QDialog):
             button.clicked.connect(action)
             row.addWidget(button)
         layout.addLayout(row)
-        self.tabs.addTab(page, '파일')
+        resource_row=QHBoxLayout()
+        resource_row.addWidget(QLabel('관련 Resource'))
+        self.resource_button=QPushButton('개인 위키·참고 자료'); self.resource_button.clicked.connect(self.open_resources); resource_row.addWidget(self.resource_button)
+        download=QPushButton('다운로드에서 가져오기'); download.clicked.connect(lambda:self.import_files(True)); resource_row.addWidget(download)
+        ai=QPushButton('AI 작업 폴더 열기'); ai.clicked.connect(self.open_folder); resource_row.addWidget(ai)
+        layout.addLayout(resource_row)
+        self.tabs.addTab(page, '작업 자료')
 
     def _make_tasks_and_journal(self):
         page = QWidget()
@@ -228,7 +309,7 @@ class ProjectManagementDialog(QDialog):
         editor_layout.addLayout(actions)
         journal_row.addWidget(editor, 1)
         layout.addLayout(journal_row, 1)
-        self.tabs.addTab(page, '일지 · 할 일')
+        self.journal_page=page
 
     def reload_projects(self, selected=None):
         self.projects.blockSignals(True)
@@ -236,8 +317,18 @@ class ProjectManagementDialog(QDialog):
         overall = QListWidgetItem('전체 · 일지와 할 일')
         overall.setData(Qt.ItemDataRole.UserRole, None)
         self.projects.addItem(overall)
-        for row in self.service.spaces():
-            item = QListWidgetItem((row['name'] + ' · Area' if row['kind'] == 'Area' else row['name']))
+        spaces=list(self.service.spaces())
+        if self.archive_toggle.isChecked():
+            spaces += self.service.db.execute("SELECT id,name,kind,grouping_criterion FROM para_space WHERE kind='Project' AND state='closed' ORDER BY name").fetchall()
+        for row in spaces:
+            if row['kind']=='Project':
+                status=self.workspace.structure.lifecycle(row['id'])['status']
+                if status=='paused' and not self.archive_toggle.isChecked(): continue
+                parent=self.workspace.structure.parents(row['id'])
+                prefix='  ↳ ' if parent else ''
+                label=prefix+row['name']+{'paused':' · 보류','completed':' · 완료','abandoned':' · 중단'}.get(status,'')
+            else: label=row['name']+' · Area'
+            item=QListWidgetItem(label)
             item.setData(Qt.ItemDataRole.UserRole, row['id'])
             self.projects.addItem(item)
         self.projects.blockSignals(False)
@@ -248,6 +339,7 @@ class ProjectManagementDialog(QDialog):
                     choice = index
                     break
         self.projects.setCurrentRow(choice)
+        if self.project_id != (self.projects.currentItem().data(Qt.ItemDataRole.UserRole) if self.projects.currentItem() else None): self.select_project(self.projects.currentItem())
 
     def select_project(self, item, previous=None):
         self.project_id = item.data(Qt.ItemDataRole.UserRole) if item else None
@@ -260,6 +352,7 @@ class ProjectManagementDialog(QDialog):
         self.journal_list.clear()
         self.journal_list.blockSignals(False)
         self.journal_id = None
+        self.journal_record_ids=[]
         self.journal_title.clear()
         self.journal_body.clear()
         self.day.setDate(QDate.fromString(work_day(), 'yyyy-MM-dd'))
@@ -272,9 +365,24 @@ class ProjectManagementDialog(QDialog):
         self.pages.setCurrentIndex(1)
         row = self.service.db.execute('SELECT grouping_criterion FROM para_space WHERE id=?',
                                       (self.project_id,)).fetchone()
-        self.project_goal.setText('목표·묶는 기준: ' + (row[0] or '아직 정하지 않았어요.'))
+        profile=self.workspace.profile(self.project_id)
+        self.project_goal.setText('시작 이유: '+profile['intent'] if profile else '기존 자료에서 파악한 목표·묶는 기준: ' + (row[0] or '아직 정하지 않았어요.'))
+        kind=self.service.db.execute('SELECT kind,state FROM para_space WHERE id=?',(self.project_id,)).fetchone()
+        self.archived=kind['state']=='closed'
+        self.is_project=kind['kind']=='Project'
+        self.tabs.setTabEnabled(1,not self.archived)
+        self.confirm_start.setVisible(self.is_project and not self.archived)
+        self.new_child.setVisible(self.is_project and not self.archived)
+        self.finish_button.setVisible(self.is_project)
+        self.finish_button.setText('다시 시작' if self.archived or (self.is_project and self.workspace.structure.lifecycle(self.project_id)['status']=='paused') else '종료·보류')
+        self.task_input.setEnabled(not self.archived); self.quick_task.setEnabled(not self.archived)
+        self.journal_title.setReadOnly(self.archived); self.journal_body.setReadOnly(self.archived)
+        self.feedback_button.setEnabled(not self.archived); self.review_button.setEnabled(not self.archived)
+        self.context_button.setEnabled(not self.archived); self.measure_button.setEnabled(not self.archived)
+        self.tabs.setCurrentIndex(0)
         try:
-            folder = self.service.project_folder(self.project_id)
+            folder = self.service.project_folder(self.project_id) if not self.archived else None
+            if folder is None: raise ValueError('종료된 프로젝트는 다시 시작한 뒤 작업하세요.')
             self.path_label.setText(str(folder))
             self.file_model.setRootPath(str(folder))
             self.file_tree.setRootIndex(self.file_model.index(str(folder)))
@@ -289,66 +397,89 @@ class ProjectManagementDialog(QDialog):
             self.records.addItem(item)
         self.reload_tasks()
         self.reload_journals()
+        self.reload_progress()
+        self.reload_units()
 
-    def create_project(self):
-        dialog = QDialog(self)
-        dialog.setWindowTitle('새 Project 시작')
-        form = QVBoxLayout(dialog)
-        form.addWidget(QLabel('어떤 일을 시작할까요?'))
-        name = QLineEdit()
-        name.setPlaceholderText('예: OI/Status 발표 준비')
-        form.addWidget(name)
-        form.addWidget(QLabel('목표나 결과물 · 비워두면 Project 이름을 사용합니다'))
-        goal = QLineEdit()
-        goal.setPlaceholderText('예: 5분 발표 자료 완성')
-        form.addWidget(goal)
-        form.addWidget(QLabel('첫 파일 · 필요한 경우만 선택'))
-        kind = QComboBox()
-        kind.addItem('작업 폴더만 준비', None)
-        for label, extension in (('발표 · PowerPoint', '.pptx'),
-                                 ('문서 · Word', '.docx'), ('표 · Excel', '.xlsx'),
-                                 ('메모 · Markdown', '.md')):
-            kind.addItem(label, extension)
-        form.addWidget(kind)
-        file_name = QLineEdit()
-        file_name.setPlaceholderText('첫 파일 이름 · 비워두면 Project 이름을 사용합니다')
-        form.addWidget(file_name)
-        row = QHBoxLayout()
-        cancel = QPushButton('취소')
-        cancel.clicked.connect(dialog.reject)
-        confirm = QPushButton('작업 시작')
-        confirm.clicked.connect(dialog.accept)
-        row.addWidget(cancel)
-        row.addWidget(confirm)
-        form.addLayout(row)
-        if dialog.exec() != QDialog.DialogCode.Accepted or not name.text().strip():
-            return
+    def create_project(self, checked=False, parent_id=None):
+        name,ok=QInputDialog.getText(self,'새 Project 시작','어떤 일을 시작할까요?')
+        if not ok or not name.strip(): return
+        intent,ok=QInputDialog.getMultiLineText(self,'새 Project 시작','왜 이 일을 하고 싶나요?')
+        if not ok or not intent.strip(): return
+        self.prepare_start(name,intent,parent_id=parent_id)
+
+    def prepare_start(self,name,intent,parent_id=None,existing=None):
+        proposal=self.workspace.proposal(name,intent,parent_id)
+        dialog=QDialog(self); dialog.setWindowTitle('작업 환경 준비'); form=QVBoxLayout(dialog)
+        form.addWidget(QLabel('목표와 작업 환경을 확인하세요. 필요할 때만 수정하면 됩니다.'))
+        reason=QLineEdit(intent); form.addWidget(reason)
+        template=QComboBox()
+        for key,val in TEMPLATES.items(): template.addItem(val[0],key)
+        template.setCurrentIndex(template.findData(self.workspace.profile(existing)['template'] if existing and self.workspace.profile(existing) else proposal['template'])); form.addWidget(template)
+        prior=self.workspace.profile(existing) if existing else None
+        folders=QLineEdit(', '.join(json.loads(prior['folder_plan_json']) if prior else proposal['folders'] if not existing else []))
+        folders.setPlaceholderText('필요한 폴더 · 쉼표로 구분, 비워도 됩니다')
+        form.addWidget(QLabel('작업 폴더 제안'+(' · 이전 방식 활용' if proposal['previous'] else ''))); form.addWidget(folders)
+        template.currentIndexChanged.connect(lambda:folders.setText(', '.join(TEMPLATES[template.currentData()][1])))
+        resources=[]; resource_layout=QVBoxLayout(); form.addLayout(resource_layout)
+        def set_resources(rows):
+            for check,_ in resources:resource_layout.removeWidget(check); check.deleteLater()
+            resources.clear()
+            for r in rows:
+                check=QCheckBox(r['name']); check.setChecked(True); resource_layout.addWidget(check); resources.append((check,r['id']))
+        set_resources(proposal['resources'])
+        form.addWidget(QLabel('관련 Resource는 연결만 합니다. 사본은 필요한 순간에 가져옵니다.'))
+        ai_button=QPushButton('AI로 작업 환경 제안 받기')
+        ai_status=QLabel(); ai_status.setWordWrap(True); form.addWidget(ai_status); form.addWidget(ai_button)
+        def request_plan():
+            payload=self.workspace.ai_input(name,reason.text(),parent_id,existing)
+            if QMessageBox.question(dialog,'AI 제안','프로젝트 이름·시작 이유·기존 작업 폴더 이름·Resource 주제 이름을 Codex CLI에 전달할까요? 실제 파일은 읽지 않습니다.')!=QMessageBox.StandardButton.Yes:return
+            ai_button.setEnabled(False); form_confirm.setEnabled(False); cancel.setEnabled(False)
+            ai_status.setText('AI가 작업 환경을 제안하고 있어요…')
+            worker=ProjectPlanWorker(payload,dialog)
+            def plan_result(result):
+                ai_button.setEnabled(True); form_confirm.setEnabled(True); cancel.setEnabled(True)
+                if isinstance(result,Exception):ai_status.setText('AI 제안 실패 · 기본 제안을 사용할 수 있습니다. '+str(result))
+                else:
+                    template.setCurrentIndex(template.findData(result['template'])); folders.setText(', '.join(result['folders']))
+                    set_resources(result['resources']); ai_status.setText('AI 제안을 확인하고 필요한 것만 선택하세요.')
+            worker.result.connect(plan_result); worker.start()
+            dialog.finished.connect(lambda _:worker.wait() if worker.isRunning() else None)
+        ai_button.clicked.connect(request_plan)
+        form_confirm=QPushButton('확인하고 시작'); form_confirm.clicked.connect(dialog.accept); form.addWidget(form_confirm)
+        cancel=QPushButton('취소'); cancel.clicked.connect(dialog.reject); form.addWidget(cancel)
+        if dialog.exec()!=QDialog.DialogCode.Accepted:return
         try:
-            project_id = self.service.create_project(name.text(), goal.text() or name.text())
-        except (OSError, ValueError) as exc:
-            QMessageBox.warning(self, 'Project 준비', str(exc))
-            return
-        self.reload_projects(project_id)
-        self.tabs.setCurrentIndex(1)
-        if kind.currentData():
-            try:
-                from .managed_workspace import safe_part
-                fallback = safe_part(name.text().replace('/', '_').replace('\\', '_'))
-                first_file = self.service.create_document(
-                    project_id, self.service.project_folder(project_id),
-                    file_name.text() or fallback, kind.currentData(),
-                )
-                QDesktopServices.openUrl(QUrl.fromLocalFile(str(first_file)))
-            except (OSError, ValueError, ImportError) as exc:
-                QMessageBox.warning(self, '첫 파일 만들기',
-                                    'Project 폴더는 만들어졌지만 첫 파일을 준비하지 못했습니다.\n' + str(exc))
+            selected=[rid for check,rid in resources if check.isChecked()]
+            plan=[x.strip() for x in folders.text().split(',') if x.strip()]
+            if existing:
+                self.workspace.confirm(existing,reason.text(),template.currentData(),plan,selected); pid=existing
+            else: pid=self.workspace.create(name,reason.text(),template.currentData(),plan,selected,parent_id)
+            self.reload_projects(pid); self.select_project(self.projects.currentItem())
+        except (OSError,ValueError) as exc: QMessageBox.warning(self,'Project 시작',str(exc))
+
+    def confirm_existing(self):
+        if not self.project_id or not self.is_project:return
+        r=self.service.db.execute('SELECT name,grouping_criterion FROM para_space WHERE id=?',(self.project_id,)).fetchone()
+        profile=self.workspace.profile(self.project_id)
+        intent=profile['intent'] if profile else r['grouping_criterion']
+        if intent and not profile:
+            answer=QMessageBox.question(self,'기존 Project 확인','기존 자료에서 파악한 목표: '+intent+'\n이 내용이 맞나요?')
+            if answer==QMessageBox.StandardButton.Yes:
+                try:
+                    p=self.workspace.proposal(r['name'],intent)
+                    folder=self.service.project_folder(self.project_id)
+                    actual=[d.name for d in folder.iterdir() if d.is_dir() and not d.is_symlink() and not d.name.startswith('.')]
+                    self.workspace.confirm(self.project_id,intent,p['template'],actual,[v['id'] for v in p['resources']]); self.select_project(self.projects.currentItem())
+                except (OSError,ValueError) as e:QMessageBox.warning(self,'기존 Project 확인',str(e))
+                return
+        self.prepare_start(r['name'],intent,existing=self.project_id)
 
     def show_record(self, item=None):
         item = item if isinstance(item, QListWidgetItem) else self.records.currentItem()
         if not item or not self.open_record:
             return
         record_id = item.data(Qt.ItemDataRole.UserRole)
-        self.close()
+        if not self.embedded: self.close()
         self.open_record([record_id])
 
     def _selected_path(self):
@@ -435,10 +566,11 @@ class ProjectManagementDialog(QDialog):
         except (OSError, ValueError, PermissionError) as exc:
             QMessageBox.warning(self, '폴더로 이동', str(exc))
 
-    def import_files(self):
+    def import_files(self, downloads=False):
         if not self.project_id:
             return
-        names, _ = QFileDialog.getOpenFileNames(self, '이 Project로 가져올 파일 선택')
+        initial=QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation) if downloads else ''
+        names, _ = QFileDialog.getOpenFileNames(self, '이 Project로 가져올 파일 선택',initial)
         if not names:
             return
         options = ('Project로 이동', '원본 유지 · 복사')
@@ -473,18 +605,19 @@ class ProjectManagementDialog(QDialog):
             for row in self.service.tasks(self.project_id):
                 item = QListWidgetItem(row['title'])
                 item.setData(Qt.ItemDataRole.UserRole, row['id'])
-                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable if not getattr(self,'archived',False) else item.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
                 item.setCheckState(Qt.CheckState.Checked if row['state'] == 'done' else Qt.CheckState.Unchecked)
                 self.tasks.addItem(item)
         self.tasks.blockSignals(False)
 
     def add_task(self):
-        if not self.project_id:
+        if not self.project_id or self.archived:
             return
         try:
             self.service.add_task(self.project_id, self.task_input.text())
             self.task_input.clear()
             self.reload_tasks()
+            self.reload_progress(); self.reload_units()
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, '할 일', str(exc))
 
@@ -495,6 +628,7 @@ class ProjectManagementDialog(QDialog):
             self.service.set_task_done(item.data(Qt.ItemDataRole.UserRole),
                                        item.checkState() == Qt.CheckState.Checked)
             self.reload_tasks()
+            self.reload_progress(); self.reload_units()
         except ValueError as exc:
             QMessageBox.warning(self, '할 일', str(exc))
 
@@ -509,7 +643,7 @@ class ProjectManagementDialog(QDialog):
         self.journal_list.blockSignals(False)
 
     def new_journal(self):
-        if not self.project_id:
+        if not self.project_id or self.archived:
             return
         self.journal_list.blockSignals(True)
         self.journal_list.setCurrentRow(-1)
@@ -535,7 +669,7 @@ class ProjectManagementDialog(QDialog):
         self.journal_record_ids = json.loads(row['record_ids_json'])
 
     def save_journal(self):
-        if not self.project_id:
+        if not self.project_id or self.archived:
             return
         try:
             self.journal_id = self.service.save_journal(
@@ -546,3 +680,264 @@ class ProjectManagementDialog(QDialog):
             self.reload_journals()
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, '일지 저장', str(exc))
+
+    def reload_progress(self):
+        if not self.project_id: return
+        self.child_list.clear()
+        children=self.workspace.structure.children(self.project_id)
+        for c in children:
+            item=QListWidgetItem(c['name']+' · '+self.workspace.structure.lifecycle(c['id'])['status'])
+            item.setData(Qt.ItemDataRole.UserRole,c['id']); self.child_list.addItem(item)
+        self.child_list.setVisible(bool(children))
+        self.progress_tasks.blockSignals(True); self.progress_tasks.clear()
+        ids=self.workspace.structure.descendants(self.project_id) if self.is_project else [self.project_id]
+        for pid in ids:
+            if pid!=self.project_id and self.workspace.structure.lifecycle(pid)['status'] in ('completed','abandoned'):continue
+            for task in self.service.tasks(pid):
+                if task['state']!='open': continue
+                label=task['title'] if pid==self.project_id else self.service.db.execute('SELECT name FROM para_space WHERE id=?',(pid,)).fetchone()[0]+' · '+task['title']
+                item=QListWidgetItem(label); item.setData(Qt.ItemDataRole.UserRole,task['id'])
+                if not self.archived:
+                    item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable); item.setCheckState(Qt.CheckState.Unchecked)
+                self.progress_tasks.addItem(item)
+        if not self.progress_tasks.count():
+            placeholder=QListWidgetItem('지금 남은 할 일이 없어요. 필요할 때만 추가하세요.'); placeholder.setFlags(Qt.ItemFlag.ItemIsEnabled); self.progress_tasks.addItem(placeholder)
+        self.progress_tasks.blockSignals(False)
+        profile=self.workspace.profile(self.project_id)
+        template=profile['template'] if profile else 'free'
+        latest=self.workspace.work.list_units(self.project_id)
+        change=next((u for u in latest if u['kind'] in ('capture','agent')),None)
+        self.latest_change.setText('최근 변화 · '+change['title'] if change else '')
+        self.latest_change.setVisible(bool(change))
+        c=self.service.db.execute('''SELECT c.* FROM pc_work_context c JOIN pc_work_unit u ON u.id=c.unit_id
+            WHERE u.project_id=? AND c.kind IN ('feedback','result','decision','next_action') ORDER BY c.recorded_at DESC LIMIT 1''',(self.project_id,)).fetchone()
+        author={'user':'내 기록','ai_agent':'AI 작성','ai_suggestion':'AI 제안'}
+        self.recent_feedback.setText(f"{author[c['author']]} · {c['kind']} · {c['body'][:260]}" if c else '')
+        self.recent_feedback.setVisible(bool(c))
+        self.progress_hint.setText('기존 프로젝트의 목표를 한 번 확인하면 이후 반복해서 묻지 않습니다.' if self.is_project and not profile and not self.archived else '')
+        self.progress_hint.setVisible(bool(self.progress_hint.text()))
+        hints={'study':'실제 시험·학습 결과','assignment':'작업물 및 받은 피드백','creative':'작품 수정·피드백','development':'구현 결과와 검증','research':'가설·관찰·다음 실험'}
+        self.progress_modules.setText(hints.get(template,''))
+        self.progress_modules.setVisible(bool(self.progress_modules.text()))
+        self.metrics.clear()
+        for m in self.workspace.measurements(self.project_id)[:8]:
+            i=QListWidgetItem(f"{m['measured_on']} · {m['label']}: {m['value']} {m['unit']}")
+            i.setData(Qt.ItemDataRole.UserRole,(m['evidence_record_id'],m['evidence_path'],m['evidence_sha'])); self.metrics.addItem(i)
+        self.metrics.setVisible(bool(self.metrics.count()))
+        self.metrics.itemDoubleClicked.connect(self.open_metric_evidence) if not getattr(self,'_metric_connected',False) else None
+        self._metric_connected=True
+        self.measure_button.setVisible(template in ('study','research','creative') or bool(self.metrics.count()))
+        questions=self.workspace.work.questions(self.project_id) if not self.archived else []
+        self.active_question=questions[0]['id'] if questions else None
+        self.question.setText('Supporter · '+questions[0]['question'] if questions else '')
+        self.response.clear(); self.supporter.setVisible(bool(questions))
+
+    def open_metric_evidence(self,item):
+        rid,path,expected=item.data(Qt.ItemDataRole.UserRole)
+        if rid and self.open_record:
+            if not self.embedded:self.close()
+            self.open_record([rid])
+        elif path and Path(path).is_file():
+            from .managed_workspace import digest
+            if digest(Path(path))==expected:QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+            else:QMessageBox.information(self,'결과 근거','기존 자료가 바뀌었습니다. 정확한 원본 버전을 아직 확보하지 못했습니다.')
+
+    def add_progress_task(self):
+        if not self.project_id or self.archived or not self.quick_task.text().strip(): return
+        try:
+            self.service.add_task(self.project_id,self.quick_task.text()); self.quick_task.clear()
+            self.reload_progress(); self.reload_tasks(); self.reload_units()
+        except (OSError,ValueError) as e: QMessageBox.warning(self,'할 일',str(e))
+
+    def progress_task_changed(self,item):
+        if self.archived: return
+        if item.data(Qt.ItemDataRole.UserRole) and item.checkState()==Qt.CheckState.Checked:
+            self.service.set_task_done(item.data(Qt.ItemDataRole.UserRole),True)
+            self.reload_progress(); self.reload_tasks(); self.reload_units()
+
+    def reload_units(self):
+        self.units.clear(); self.unit_detail.clear()
+        labels={'capture':'파일 변화','agent':'AI 작업','manual':'사용자 기록','planning':'계획'}
+        for u in self.workspace.work.list_units(self.project_id):
+            item=QListWidgetItem(u['observed_at'][:16].replace('T',' ')+' · '+labels.get(u['kind'],u['kind'])+' · '+u['title'])
+            item.setData(Qt.ItemDataRole.UserRole,u['id']); self.units.addItem(item)
+        if self.units.count(): self.units.setCurrentRow(0)
+
+    def selected_unit(self):
+        item=self.units.currentItem()
+        return item.data(Qt.ItemDataRole.UserRole) if item else None
+
+    def show_unit(self,item,previous=None):
+        unit=self.selected_unit()
+        if not unit: self.unit_detail.clear(); return
+        lines=[]
+        evidence=self.workspace.work.evidence(unit)
+        if evidence: lines.append('실제 파일 변화'); lines.extend('- '+r['title'] for r in evidence)
+        labels={'user':'나','ai_agent':'AI 작성','ai_suggestion':'AI 제안'}
+        for context in self.workspace.work.contexts(unit):
+            lines.append(f"[{labels.get(context['author'],context['author'])} · {context['kind']}] {context['body']}")
+        for task in self.workspace.work.tasks_for_unit(unit): lines.append('연결된 할 일: '+task['title'])
+        for artifact in self.workspace.context_artifacts(unit):
+            lines.append('첨부 근거: '+Path(artifact['path']).name+(' · 원본 버전 확보됨' if artifact['record_id'] else ' · 다음 수집에서 버전 확인'))
+        self.unit_detail.setPlainText('\n'.join(lines) or '현재 기록에는 파일 변화만 남아 있습니다.')
+
+    def save_unit_learning(self):
+        unit=self.selected_unit()
+        if not unit:return
+        rows=[c for c in self.workspace.work.contexts(unit) if c['kind'] in ('learning','decision','reason','result','feedback')]
+        if not rows:
+            QMessageBox.information(self,'Resource','먼저 이 작업에 배운 점이나 판단 근거를 남겨주세요.');return
+        options=[f"{i+1}. [{c['author']}] {c['body'][:100]}" for i,c in enumerate(rows)]
+        value,ok=QInputDialog.getItem(self,'Resource에 남기기','다시 활용할 내용',options,0,False)
+        if not ok:return
+        name,ok=QInputDialog.getText(self,'Resource에 남기기','지식 주제 이름')
+        if not ok or not name.strip():return
+        key,ok=QInputDialog.getText(self,'Resource에 남기기','짧은 항목 이름',text=rows[options.index(value)]['body'][:60])
+        if not ok or not key.strip():return
+        try:
+            rid=self.workspace.wiki.topic(name)
+            self.workspace.wiki.from_context(rid,rows[options.index(value)]['id'],key)
+            self.workspace.wiki.render(rid)
+            QMessageBox.information(self,'Resource','선택한 기록과 출처를 개인 위키에 연결했습니다.')
+        except (OSError,ValueError) as e:QMessageBox.warning(self,'Resource',str(e))
+
+    def open_unit_records(self):
+        unit=self.selected_unit()
+        if not unit or not self.open_record:return
+        ids=list(dict.fromkeys([r['id'] for r in self.workspace.work.evidence(unit)]+[r['record_id'] for r in self.workspace.context_artifacts(unit) if r['record_id']]))
+        if ids:
+            if not self.embedded:self.close()
+            self.open_record(ids)
+
+    def answer_supporter(self):
+        if not self.active_question:return
+        if self.workspace.work.answer(self.active_question,self.response.text()):
+            self.reload_progress(); self.reload_units()
+
+    def skip_supporter(self):
+        if self.active_question:
+            self.workspace.work.dismiss(self.active_question); self.reload_progress(); self.reload_units()
+
+    def add_context(self,unit=None):
+        if not self.project_id or self.archived:return
+        kinds={'피드백':'feedback','이렇게 결정한 이유':'reason','결정':'decision','결과':'result','배운 점':'learning','다음 행동':'next_action','메모·관찰':'observation'}
+        dialog=QDialog(self); dialog.setWindowTitle('기록 보완'); dialog.resize(490,330); form=QVBoxLayout(dialog)
+        form.addWidget(QLabel('지금 필요한 맥락만 남기세요.'))
+        choice=QComboBox()
+        for label,kind in kinds.items():choice.addItem(label,kind)
+        form.addWidget(choice)
+        body=QTextEdit(); body.setPlaceholderText('내가 내린 결정, 받은 피드백, 다음 행동 등'); form.addWidget(body,1)
+        evidence=QLineEdit(); evidence.setReadOnly(True); evidence.setPlaceholderText('관련 문서·이미지·기존 녹음 파일 (선택)'); form.addWidget(evidence)
+        browse=QPushButton('근거 파일 선택'); browse.clicked.connect(lambda:evidence.setText(QFileDialog.getOpenFileName(dialog,'관련 자료')[0])); form.addWidget(browse)
+        create_task=QCheckBox('다음 할 일로도 연결'); create_task.hide(); form.addWidget(create_task)
+        choice.currentIndexChanged.connect(lambda:create_task.setVisible(choice.currentData()=='next_action'))
+        row=QHBoxLayout(); save=QPushButton('저장'); save.clicked.connect(dialog.accept); row.addWidget(save)
+        cancel=QPushButton('건너뛰기'); cancel.clicked.connect(dialog.reject); row.addWidget(cancel); form.addLayout(row)
+        if dialog.exec()!=QDialog.DialogCode.Accepted or not body.toPlainText().strip():return
+        try:
+            text=body.toPlainText().strip(); kind=choice.currentData()
+            task=self.service.add_task(self.project_id,text) if kind=='next_action' and create_task.isChecked() else None
+            self.workspace.record_context(self.project_id,kind,text,unit,task,evidence.text() or None)
+            self.reload_tasks(); self.reload_units(); self.reload_progress()
+        except (OSError,ValueError) as e: QMessageBox.warning(self,'기록 보완',str(e))
+
+    def review_work(self):
+        if not self.project_id or self.archived:return
+        self.tabs.setCurrentIndex(2); self.change_tabs.setCurrentIndex(1); self.new_journal()
+
+    def add_measurement(self):
+        if not self.project_id or self.archived:return
+        dialog=QDialog(self); dialog.setWindowTitle('실제 결과 기록'); form=QVBoxLayout(dialog)
+        label=QLineEdit(); label.setPlaceholderText('예: 모의시험 점수'); form.addWidget(label)
+        value=QLineEdit(); value.setPlaceholderText('실제 측정값'); form.addWidget(value)
+        unit=QLineEdit(); unit.setPlaceholderText('단위 (선택)'); form.addWidget(unit)
+        day=QDateEdit(QDate.currentDate()); day.setCalendarPopup(True); form.addWidget(day)
+        source=QLineEdit(); source.setReadOnly(True); source.setPlaceholderText('결과 자료 (선택)'); form.addWidget(source)
+        choose=QPushButton('결과 자료 선택'); choose.clicked.connect(lambda:source.setText(QFileDialog.getOpenFileName(dialog,'결과 자료')[0])); form.addWidget(choose)
+        button=QPushButton('저장'); button.clicked.connect(dialog.accept); form.addWidget(button)
+        if dialog.exec()==QDialog.DialogCode.Accepted:
+            try:
+                self.workspace.measurement(self.project_id,label.text(),value.text(),unit.text(),day.date().toString('yyyy-MM-dd'),source.text() or None)
+                self.reload_units(); self.reload_progress()
+            except (ValueError,OSError) as e: QMessageBox.warning(self,'실제 결과',str(e))
+
+    def open_resources(self,checked=False,initial_query=''):
+        dialog=QDialog(self); dialog.setWindowTitle('개인 위키 · 참고 자료'); dialog.resize(740,520)
+        layout=QVBoxLayout(dialog); search=QLineEdit(); search.setPlaceholderText('Resource 검색 · 비워두면 관련 자료'); layout.addWidget(search)
+        topics=QListWidget(); layout.addWidget(topics,1)
+        entries=QListWidget(); layout.addWidget(entries,1)
+        detail=QTextEdit(); detail.setReadOnly(True); layout.addWidget(detail,2)
+        def load():
+            topics.clear()
+            rows=self.workspace.wiki.find(search.text()) if search.text().strip() or not self.project_id else self.workspace.related(self.project_id)
+            for r in rows:
+                i=QListWidgetItem(r['name']); i.setData(Qt.ItemDataRole.UserRole,r['id']); topics.addItem(i)
+        def select(item,_old=None):
+            entries.clear(); detail.clear()
+            if item:
+                for e in self.workspace.wiki.entries(item.data(Qt.ItemDataRole.UserRole)):
+                    i=QListWidgetItem(e['entry_key']); i.setData(Qt.ItemDataRole.UserRole,e['id']); entries.addItem(i)
+        def describe(item,_old=None):
+            detail.clear()
+            if not item:return
+            eid=item.data(Qt.ItemDataRole.UserRole)
+            e=self.service.db.execute('SELECT * FROM pc_resource_entry WHERE id=?',(eid,)).fetchone()
+            sources=self.workspace.wiki.evidence(eid)
+            detail.setPlainText(e['body']+'\n\n출처:\n'+'\n'.join((r['project_name'] or '독립 자료')+' · '+(r['record_title'] or r['work_title'] or '') for r in sources))
+        def copy():
+            i=entries.currentItem(); t=topics.currentItem()
+            if not i or not t or not self.project_id or self.archived:return
+            evidence=self.workspace.wiki.evidence(i.data(Qt.ItemDataRole.UserRole))
+            sources=[r for r in evidence if r['record_id']]
+            if not sources:return
+            names=[f"{n+1}. {r['project_name'] or '자료'} · {r['record_title'] or r['record_id']}" for n,r in enumerate(sources)]
+            name,ok=QInputDialog.getItem(dialog,'참고 자료 가져오기','사용할 원본 버전',names,0,False)
+            if not ok:return
+            try:
+                path=self.workspace.wiki.copy_to_project(t.data(Qt.ItemDataRole.UserRole),self.project_id,sources[names.index(name)]['record_id'])
+                QMessageBox.information(dialog,'참고 자료',str(path))
+            except (ValueError,OSError) as e: QMessageBox.warning(dialog,'참고 자료',str(e))
+        def link():
+            t=topics.currentItem()
+            if not t or not self.project_id or not self.is_project or self.archived:return
+            self.workspace.structure.connect(self.project_id,t.data(Qt.ItemDataRole.UserRole),'resource_reference','사용자가 선택한 참고 자료')
+            search.clear(); load()
+        search.textChanged.connect(load); topics.currentItemChanged.connect(select); entries.currentItemChanged.connect(describe)
+        row=QHBoxLayout()
+        if self.project_id and not self.archived:
+            button=QPushButton('프로젝트에 연결'); button.clicked.connect(link); row.addWidget(button)
+            button=QPushButton('선택 원본의 작업용 사본 만들기'); button.clicked.connect(copy); row.addWidget(button)
+        def worklog():
+            t=topics.currentItem()
+            if not t:return
+            log=self.workspace.wiki.log(t.data(Qt.ItemDataRole.UserRole))
+            info=QDialog(dialog); info.setWindowTitle('Resource 변화 이력'); info.resize(650,430); box=QVBoxLayout(info)
+            body=QTextEdit(); body.setReadOnly(True); body.setPlainText('\n\n'.join(f"{r['occurred_at']} · v{r['revision']} · {r['action']}\n이전: {r['old_body'] or '-'}\n현재: {r['new_body']}" for r in log) or '아직 변화 이력이 없습니다.')
+            box.addWidget(body); info.exec()
+        button=QPushButton('Worklog'); button.clicked.connect(worklog); row.addWidget(button)
+        layout.addLayout(row); search.setText(initial_query); load()
+        if topics.count():topics.setCurrentRow(0)
+        dialog.exec()
+
+    def finish_project(self):
+        if not self.project_id or not self.is_project:return
+        pid=self.project_id; status=self.workspace.structure.lifecycle(pid)['status']
+        if status in ('completed','abandoned','paused'):
+            self.workspace.resume(pid); self.reload_projects(pid); self.select_project(self.projects.currentItem()); return
+        dialog=QDialog(self); dialog.setWindowTitle('프로젝트 정리'); dialog.resize(500,440); form=QVBoxLayout(dialog)
+        form.addWidget(QLabel('지금까지의 변화와 남은 일을 확인하세요. 답변은 선택입니다.'))
+        snapshot=QTextEdit(); snapshot.setReadOnly(True)
+        snapshot.setPlainText('\n'.join([u['title'] for u in self.workspace.work.list_units(pid)[:6]]+['남은 할 일: '+t['title'] for t in self.service.tasks(pid) if t['state']=='open']))
+        form.addWidget(snapshot)
+        choice=QComboBox()
+        for label,value in [('완료','completed'),('중단','abandoned'),('잠시 보류','paused')]: choice.addItem(label,value)
+        form.addWidget(choice)
+        result=QLineEdit(); result.setPlaceholderText('결과 · 선택'); form.addWidget(result)
+        learning=QLineEdit(); learning.setPlaceholderText('배운 점 · 선택'); form.addWidget(learning)
+        resource=QLineEdit(); resource.setPlaceholderText('재사용할 Resource 주제 · 선택'); form.addWidget(resource)
+        button=QPushButton('정리하고 닫기'); button.clicked.connect(dialog.accept); form.addWidget(button)
+        if dialog.exec()!=QDialog.DialogCode.Accepted:return
+        try:
+            self.workspace.finish(pid,choice.currentData(),result.text(),learning.text(),resource.text())
+            self.archive_toggle.setChecked(True); self.reload_projects(pid); self.select_project(self.projects.currentItem())
+        except (OSError,ValueError) as e: QMessageBox.warning(self,'프로젝트 정리',str(e))

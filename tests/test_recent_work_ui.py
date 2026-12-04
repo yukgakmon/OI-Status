@@ -19,7 +19,7 @@ class RecentWorkUITest(unittest.TestCase):
             lib.db.execute('INSERT INTO context_question(id,record_id,question,created_at) VALUES (?,?,?,?)',(uid(),old,'이전 작업의 이유는?',now()));lib.db.commit()
             file.write_text('second',encoding='utf-8');lib.capture();lib.db.close()
             with patch.object(Window,'startup'),patch.object(Window,'resume_pending'):
-                w=Window(root/'vault');w.show();app.processEvents()
+                w=Window(root/'vault');w.show();app.processEvents();w.show_all_recent();app.processEvents()
                 try:
                     self.assertTrue(w.overview.isVisible());self.assertFalse(w.timeline_panel.isVisible())
                     self.assertNotIn(old,w.capture_period())

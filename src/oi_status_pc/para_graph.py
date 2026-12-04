@@ -101,6 +101,10 @@ class ParaGraph(QWidget):
         self.topic_button=QPushButton('＋ 소주제')
         self.topic_button.clicked.connect(self.add_topic)
         bar.addWidget(self.topic_button)
+        self.open_space_button=QPushButton('선택 공간 열기')
+        self.open_space_button.clicked.connect(self.open_selected_space)
+        self.open_space_button.setEnabled(False)
+        bar.addWidget(self.open_space_button)
         self.rename_button=QPushButton('공간 이름 변경')
         self.rename_button.clicked.connect(self.rename_project)
         bar.addWidget(self.rename_button)
@@ -191,6 +195,13 @@ class ParaGraph(QWidget):
         kind=self.browser.kind(self.selected_key[1]) if self.selected_key and self.selected_key[0]=='space' else None
         self.topic_button.setEnabled(kind=='Project')
         self.rename_button.setEnabled(kind in ('Project','Area'))
+        row=self.lib.db.execute('SELECT kind,state FROM para_space WHERE id=?',(self.selected_key[1],)).fetchone() if self.selected_key and self.selected_key[0]=='space' else None
+        self.open_space_button.setEnabled(bool(row and row['kind'] in ('Project','Recource') and hasattr(self.window(),'open_para_space')))
+        self.open_space_button.setText('종료한 Project 열기' if row and row['kind']=='Project' and row['state']=='closed' else '선택 공간 열기')
+
+    def open_selected_space(self):
+        if self.selected_key and self.selected_key[0]=='space' and hasattr(self.window(),'open_para_space'):
+            self.window().open_para_space(self.selected_key[1])
 
     def reset(self):
         if self.stack.currentWidget()==self.tree:self.tree.collapseAll()

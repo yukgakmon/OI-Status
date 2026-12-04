@@ -58,7 +58,7 @@ class Window(QMainWindow):
         widget=QWidget(); self.setCentralWidget(widget)
         layout=QVBoxLayout(widget)
         self.navigation=QTabWidget()
-        for name in ('최근 작업', '자료 찾기', 'PARA 그래프'):
+        for name in ('작업 공간', '자료 찾기', 'PARA 그래프'):
             self.navigation.addTab(QWidget(),name)
         self.navigation.setMaximumHeight(self.navigation.tabBar().sizeHint().height()+6)
         layout.addWidget(self.navigation)
@@ -250,9 +250,17 @@ class Window(QMainWindow):
         self.back_button.setText('파일 상세 닫기')
         self.back_button.clicked.disconnect()
         self.back_button.clicked.connect(self.close_recent_detail)
-        self.navigation.currentChanged.connect(self.switch_view)
+        self._legacy_recent=False
+        from .project_management_view import ProjectManagementDialog
+        self.project_dialog=ProjectManagementDialog(self.lib,self,open_record=self.open_journal_records,embedded=True,open_recent=self.show_all_recent)
+        layout.addWidget(self.project_dialog,1)
+        self.project_dialog.projects.currentItemChanged.connect(self.project_workspace_selected)
+        self.navigation.currentChanged.connect(self.navigation_changed)
+        self.navigation.tabBarClicked.connect(lambda i:self.navigation_changed() if i==0 and self._legacy_recent else None)
+        settings.addAction('전체 변화 기록 보기',self.show_all_recent)
         from .retrieval_view import RetrievalPanel
         self.retrieval=RetrievalPanel(self.lib)
+        self.retrieval.context_lookup.clicked.connect(self.show_context_search)
         layout.addWidget(self.retrieval,1)
         self.switch_view()
         self.reuse_button=QPushButton('선택 자료로 Project 시작')
@@ -401,29 +409,71 @@ class Window(QMainWindow):
         dialog.show()
 
     def show_project_management(self, selected_project=None):
-        from .project_management_view import ProjectManagementDialog
-        current = getattr(self, 'project_dialog', None)
-        if current and current.isVisible():
-            current.raise_()
-            current.activateWindow()
-            return
-        dialog = ProjectManagementDialog(
-            self.lib, self, selected_project=selected_project,
-            open_record=self.open_journal_records,
-        )
-        self.project_dialog = dialog
-        def complete_project_step():
-            if dialog.project_id:
-                with self.lib.db:
-                    self.lib.db.execute("INSERT OR REPLACE INTO pc_setting VALUES ('first_use_stage','complete')")
-                self.first_use_resume.hide()
-            self.refresh_spaces()
-        dialog.finished.connect(complete_project_step)
-        dialog.show()
+        self._legacy_recent=False
+        self.navigation.setCurrentIndex(0)
+        if selected_project:
+            state=self.lib.db.execute("SELECT p.state,l.status FROM para_space p LEFT JOIN pc_project_lifecycle l ON l.project_id=p.id WHERE p.id=?",(selected_project,)).fetchone()
+            if state and (state[0]=='closed' or state[1]=='paused'): self.project_dialog.archive_toggle.setChecked(True)
+            self.project_dialog.reload_projects(selected_project)
+        else:self.project_dialog.reload_projects(self.project_dialog.project_id)
+        self.switch_view()
+
+    def project_workspace_selected(self,*args):
+        if self.project_dialog.project_id and self.lib.db.execute("SELECT 1 FROM pc_setting WHERE key='first_use_stage' AND value='review'").fetchone():
+            with self.lib.db:self.lib.db.execute("UPDATE pc_setting SET value='complete' WHERE key='first_use_stage'")
+            self.first_use_resume.hide()
 
     def show_quick_start(self):
         self.show_project_management()
-        QTimer.singleShot(0, self.project_dialog.create_project)
+        QTimer.singleShot(0,self.project_dialog.create_project)
+
+    def navigation_changed(self,*args):
+        self._legacy_recent=False
+        self.switch_view()
+
+    def open_para_space(self,space_id):
+        row=self.lib.db.execute('SELECT kind,name FROM para_space WHERE id=?',(space_id,)).fetchone()
+        if not row:return
+        if row['kind']=='Project':self.show_project_management(space_id)
+        elif row['kind']=='Recource':
+            self.show_project_management()
+            self.project_dialog.reload_projects()
+            self.project_dialog.open_resources(initial_query=row['name'])
+
+    def show_context_search(self):
+        prompt=self.retrieval.input.text().strip()
+        if not prompt:
+            prompt,ok=QInputDialog.getText(self,'작업 맥락 찾기','찾으려는 내용이나 프로젝트 이름')
+            if not ok or not prompt.strip():return
+        hits=self.project_dialog.workspace.search_context(prompt)
+        dialog=QDialog(self); dialog.setWindowTitle('내 작업 맥락·Resource'); dialog.resize(800,550)
+        box=QVBoxLayout(dialog); listing=QListWidget(); box.addWidget(listing,2)
+        content=QTextEdit(); content.setReadOnly(True); box.addWidget(content,1)
+        for hit in hits:
+            item=QListWidgetItem(f"{hit['category']} · {hit['name']} · {hit['body'][:80]}"); item.setData(Qt.ItemDataRole.UserRole,hit); listing.addItem(item)
+        def inspect(item,_old=None):
+            if item:
+                h=item.data(Qt.ItemDataRole.UserRole); content.setPlainText(f"{h['author']} · {h['kind']}\n{h['body']}")
+        def open_hit():
+            item=listing.currentItem()
+            if not item:return
+            h=item.data(Qt.ItemDataRole.UserRole); dialog.accept()
+            if h['category']=='Resource':
+                self.show_project_management(); self.project_dialog.open_resources(initial_query=h['name'])
+            else:
+                self.show_project_management(h['project_id']); self.project_dialog.tabs.setCurrentIndex(2); self.project_dialog.change_tabs.setCurrentIndex(0)
+                for i in range(self.project_dialog.units.count()):
+                    if self.project_dialog.units.item(i).data(Qt.ItemDataRole.UserRole)==h['unit_id']:self.project_dialog.units.setCurrentRow(i);break
+        listing.currentItemChanged.connect(inspect)
+        button=QPushButton('해당 작업·Resource 열기'); button.clicked.connect(open_hit); box.addWidget(button)
+        if hits:listing.setCurrentRow(0)
+        else:content.setPlainText('일치하는 작업 맥락이나 Resource가 없습니다.')
+        dialog.exec()
+
+    def show_all_recent(self):
+        self.navigation.setCurrentIndex(0)
+        self._legacy_recent=True
+        self.switch_view()
 
     def first_use_ai(self):
         if self.capture_only:
@@ -574,7 +624,8 @@ class Window(QMainWindow):
     def switch_view(self,*args):
         self.journal_detail=False
         mode=self.navigation.currentIndex()
-        self.desk.setVisible(mode!=2)
+        self.desk.setVisible(mode==0 and self._legacy_recent)
+        self.project_dialog.setVisible(mode==0 and not self._legacy_recent)
         self.timeline_panel.hide()
         self.detail_dialog.close()
         self.tabs.setOrientation(Qt.Orientation.Vertical if mode==0 else Qt.Orientation.Horizontal)
@@ -716,6 +767,9 @@ class Window(QMainWindow):
         self.answer_row.setEnabled(True)
         self.statusBar().showMessage(message)
         self.refresh_spaces()
+        if self.project_dialog.project_id:
+            self.project_dialog.reload_progress(); self.project_dialog.reload_units()
+        else:self.project_dialog.reload_projects()
         if task_tag=='capture':
             pending=self.lib.db.execute("SELECT 1 FROM pc_initial_collection WHERE state='planned' LIMIT 1").fetchone()
             first=self.lib.db.execute("SELECT 1 FROM pc_setting WHERE key='first_capture'").fetchone()
@@ -1172,12 +1226,12 @@ class Window(QMainWindow):
         self.journal_detail=False
         self.back_button.hide()
         self.detail_dialog.close()
-        self.overview.setVisible(mode==0)
+        self.overview.setVisible(mode==0 and self._legacy_recent)
         self.items.setVisible(mode==1)
         self.tabs.setVisible(mode==1)
         self.change_link_button.hide()
         self.accept_button.hide()
-        if mode==0:
+        if mode==0 and self._legacy_recent:
             proposed={(rid,name) for rid,links in contexts.items() for name,state in links if state=='proposed'}
             self.journal_bodies=bodies
             self.overview.render(groups,bodies,questions,proposed,self.journal_times,0)
