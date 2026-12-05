@@ -61,8 +61,8 @@ class AggregateJournalTodoTest(unittest.TestCase):
                                 if dialog.all_task_list.item(i).data(Qt.ItemDataRole.UserRole)[0] == project_id)
             dialog.open_aggregate_task(project_task)
             self.assertEqual(dialog.project_id, project_id)
-            self.assertEqual(dialog.tabs.currentIndex(), 2)
-            self.assertEqual(dialog.tasks.currentItem().text(), '발표 순서 정리')
+            self.assertEqual(dialog.tabs.currentIndex(), 0)
+            self.assertEqual(dialog.progress_tasks.currentItem().text(), '발표 순서 정리')
 
             dialog.projects.setCurrentRow(0)
             linked_legacy = next(dialog.all_journal_list.item(i)
