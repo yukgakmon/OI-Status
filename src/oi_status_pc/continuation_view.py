@@ -5,7 +5,7 @@ from html import escape
 from PySide6.QtCore import Qt,QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QWidget,QDialog,QVBoxLayout,QHBoxLayout,QSplitter,QLabel,QPushButton,QListWidget,QListWidgetItem,QTextBrowser,QLineEdit,QInputDialog,QFileDialog,QMessageBox,QMenu)
-from .continuation import WorkProducts,ShareRooms
+from .continuation import WorkProducts,ShareRooms,ShareFolderChanged
 from .manual_work import role_folder
 from .retrieval_view import SearchTask
 
@@ -85,7 +85,7 @@ class SharePanel(QWidget):
         left=QWidget();ls=QVBoxLayout(left);ls.setContentsMargins(0,0,8,0);split.addWidget(left)
         header=QHBoxLayout();ls.addLayout(header);header.addWidget(QLabel('공유 채팅방'),1)
         self.room_menu=QPushButton('···');self.room_menu.setObjectName('quiet');room_menu=QMenu(self.room_menu)
-        room_menu.addAction('기존 공유 폴더 연결',lambda:self.new(existing=True));room_menu.addAction('채팅방 제목 변경',self.rename);room_menu.addSeparator();room_menu.addAction('최근 공유본 폴더 열기',self.open_latest);room_menu.addAction('전체 공유 이력 폴더 열기',self.open_room);self.room_menu.setMenu(room_menu);header.addWidget(self.room_menu)
+        room_menu.addAction('기존 공유 폴더 연결',lambda:self.new(existing=True));room_menu.addAction('채팅방 제목 변경',self.rename);room_menu.addSeparator();room_menu.addAction('현재 공유 폴더 열기',self.open_latest);room_menu.addAction('공유 변경 이력 보기',self.open_history);self.room_menu.setMenu(room_menu);header.addWidget(self.room_menu)
         self.new_button=QPushButton('+ 새 채팅방');self.new_button.setObjectName('quiet');self.new_button.clicked.connect(self.new);ls.addWidget(self.new_button)
         self.rooms=QListWidget();ls.addWidget(self.rooms,1);self.rooms.currentItemChanged.connect(self.load)
         center=QWidget();cs=QVBoxLayout(center);cs.setContentsMargins(8,0,8,0);split.addWidget(center)
@@ -98,7 +98,8 @@ class SharePanel(QWidget):
         self.files_menu=QPushButton('···');self.files_menu.setObjectName('quiet');files_menu=QMenu(self.files_menu);files_menu.addAction('직접 파일 추가',self.add_local);files_menu.addAction('선택 자료 제외',self.remove);files_menu.addAction('최신 작업 버전 확인',self.refresh_selected);self.files_menu.setMenu(files_menu);right_title.addWidget(self.files_menu)
         self.selected=QListWidget();rs.addWidget(self.selected,1)
         self.selected.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu);self.selected.customContextMenuRequested.connect(self.selected_menu)
-        self.status=QLabel();self.status.setObjectName('muted');self.status.setWordWrap(True);rs.addWidget(self.status)
+        info=QHBoxLayout();rs.addLayout(info);self.status=QLabel();self.status.setObjectName('muted');self.status.setWordWrap(True);info.addWidget(self.status,1)
+        self.history_button=QPushButton('이력 보기');self.history_button.setObjectName('quiet');self.history_button.clicked.connect(self.open_history);info.addWidget(self.history_button)
         self.create_button=QPushButton('공유용 폴더 만들기');self.create_button.setObjectName('primary');self.create_button.clicked.connect(self.publish);rs.addWidget(self.create_button)
         split.setSizes([180,500,310]);split.setStretchFactor(1,2);split.setStretchFactor(2,1)
     def selected_menu(self,pos):
@@ -131,8 +132,9 @@ class SharePanel(QWidget):
         self.selection_title.setText(f"공유할 자료 · {len(state['selected'])}개")
         busy=bool(self.task and self.task.isRunning())
         if self.sid:
-            revs=self.store.revisions(self.sid);self.status.setText(f'이전 공유본 {len(revs)}개 보존됨' if revs else '아직 공유본을 만들지 않았어요.')
-        else:self.status.setText('대화하면 자료가 여기에 모입니다.')
+            revs=self.store.revisions(self.sid);self.status.setText(f'현재 공유본 v{revs[0]["number"]:03d} · 변경 이력 {len(revs)}개' if revs else '아직 공유본을 만들지 않았어요.')
+            self.create_button.setText('공유용 폴더 업데이트' if revs else '공유용 폴더 만들기');self.history_button.setVisible(bool(revs))
+        else:self.status.setText('대화하면 자료가 여기에 모입니다.');self.create_button.setText('공유용 폴더 만들기');self.history_button.hide()
         self.send.setEnabled(bool(self.pid) and not busy);self.input.setEnabled(bool(self.pid) and not busy)
         self.new_button.setEnabled(bool(self.pid));self.room_menu.setEnabled(bool(self.pid));self.files_menu.setEnabled(bool(self.sid) and not busy)
         self.create_button.setEnabled(bool(self.sid and state['selected']) and not busy)
@@ -216,12 +218,50 @@ class SharePanel(QWidget):
             self.store.update(self.sid,state);self.render()
     def publish(self):
         if not self.sid or (self.task and self.task.isRunning()):return
-        try:path=self.store.publish(self.sid,self.state()['selected']);self.render();self.status.setText('새 공유본 생성: '+path.name);QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+        try:
+            try:path=self.store.publish(self.sid,self.state()['selected'])
+            except ShareFolderChanged as exc:
+                if QMessageBox.question(self,'현재 공유 폴더 변경',str(exc)+'\n현재 편집 상태를 이력으로 저장하고 공유 폴더를 갱신할까요?')!=QMessageBox.StandardButton.Yes:return
+                path=self.store.publish(self.sid,self.state()['selected'],preserve_manual=True)
+            self.render();self.status.setText('현재 공유 폴더에 반영 완료 · 이전 내용은 변경 이력에서 확인할 수 있어요.');QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
         except (OSError,ValueError,KeyError,RuntimeError) as exc:QMessageBox.warning(self,'공유본 만들기',str(exc))
     def open_room(self):
         if self.sid:QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.store.folder(self.sid))))
     def open_latest(self):
         if not self.sid:return
-        revisions=self.store.revisions(self.sid)
-        if revisions:QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.store.folder(self.sid)/revisions[0]['relative_folder'])))
-        else:self.open_room()
+        try:QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.store.current_location(self.sid))))
+        except (OSError,ValueError) as exc:QMessageBox.warning(self,'현재 공유 폴더',str(exc))
+    def open_history(self):
+        if not self.sid:return
+        try:self.store.current_location(self.sid);ShareHistoryDialog(self.store,self.sid,self).exec()
+        except (OSError,ValueError) as exc:QMessageBox.warning(self,'공유 변경 이력',str(exc))
+
+class ShareHistoryDialog(QDialog):
+    def __init__(self,store,sid,parent=None):
+        super().__init__(parent);self.store=store;self.sid=sid
+        self.setWindowTitle('공유 변경 이력');self.resize(740,490);layout=QVBoxLayout(self)
+        layout.addWidget(QLabel('공유 폴더 하나의 변경 이력입니다. 필요한 과거 버전만 별도로 꺼낼 수 있어요.'))
+        split=QSplitter();layout.addWidget(split,1);self.versions=QListWidget();self.details=QListWidget();split.addWidget(self.versions);split.addWidget(self.details)
+        self.versions.currentItemChanged.connect(self.show_version);self.export_button=QPushButton('선택한 공유본 내보내기');self.export_button.setObjectName('primary');self.export_button.clicked.connect(self.export);layout.addWidget(self.export_button)
+        for r in store.revisions(sid):
+            from datetime import datetime,timezone,timedelta
+            stamp=datetime.fromisoformat(r['created_at']).astimezone(timezone(timedelta(hours=9))).strftime('%m-%d %H:%M')
+            i=QListWidgetItem(f"v{r['number']:03d} · {stamp}"+(' · 직접 수정' if r['revision_type']=='manual' else ''));i.setData(ROLE,r['number']);self.versions.addItem(i)
+        if self.versions.count():self.versions.setCurrentRow(0)
+        else:self.export_button.setEnabled(False)
+    def show_version(self,item,previous=None):
+        self.details.clear()
+        if not item:return
+        changes=self.store.changes(self.sid,item.data(ROLE))
+        for key,label in [('added','추가'),('changed','변경'),('removed','제외')]:
+            for name in changes[key]:self.details.addItem(f'{label} · {name}')
+        if not any(changes[k] for k in ('added','changed','removed')):self.details.addItem('내용 변화 없음')
+        self.details.addItem('── 포함된 자료 ──')
+        for name in changes['files']:self.details.addItem(name)
+    def export(self):
+        item=self.versions.currentItem()
+        if not item:return
+        destination=QFileDialog.getExistingDirectory(self,'이전 공유본을 내보낼 위치')
+        if not destination:return
+        try:path=self.store.export_revision(self.sid,item.data(ROLE),destination);QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+        except (OSError,ValueError) as exc:QMessageBox.warning(self,'공유 이력 내보내기',str(exc))

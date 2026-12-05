@@ -7,10 +7,10 @@ import tomllib
 from pathlib import Path
 from oi_status_pc.core import Library
 from oi_status_pc.project_workspace import ProjectWorkspace
-from oi_status_pc.continuation import WorkProducts,ShareRooms
+from oi_status_pc.continuation import WorkProducts,ShareRooms,ShareFolderChanged
 from oi_status_pc.project_agent import AgentProject,install_project_agent,drain_requests
 from PySide6.QtWidgets import QApplication
-from oi_status_pc.continuation_view import SharePanel,WorkProductDialog
+from oi_status_pc.continuation_view import SharePanel,WorkProductDialog,ShareHistoryDialog
 
 class ContinuationTests(unittest.TestCase):
     def setUp(self):
@@ -34,10 +34,41 @@ class ContinuationTests(unittest.TestCase):
         rev1=store.publish(sid,[item]);a.write_text('v2',encoding='utf-8')
         with self.assertRaises(ValueError):store.publish(sid,[item])
         new=store.local_candidate(self.pid,a);state['selected']=[new];store.update(sid,state,'새 제목');rev2=store.publish(sid,[new])
-        self.assertEqual('v1',(rev1/'draft.txt').read_text());self.assertEqual('v2',(rev2/'draft.txt').read_text());self.assertEqual(rev1.parent,rev2.parent)
+        self.assertEqual(rev1,rev2);self.assertEqual('v2',(rev2/'draft.txt').read_text());self.assertEqual(['현재 공유본'],[p.name for p in rev2.parent.iterdir()]);export=store.export_revision(sid,1,self.root);self.assertEqual('v1',(export/'draft.txt').read_text());self.assertEqual(['draft.txt'],store.changes(sid,2)['changed'])
         self.assertEqual('새 제목',store.room(sid)['title']);self.assertEqual(2,len(store.revisions(sid)));self.assertEqual(state,json.loads(store.room(sid)['payload']))
         panel=SharePanel(self.lib);panel.set_project(self.pid);self.assertEqual(1,panel.rooms.count());self.assertEqual(1,panel.selected.count());panel.deleteLater()
         dialog=WorkProductDialog(self.lib,self.pid);self.assertGreater(dialog.groups.count(),0);dialog.deleteLater()
+    def test_share_history_preserves_manual_changes_and_avoids_duplicate_version(self):
+        store=ShareRooms(self.lib);sid=store.create(self.pid,'공유 폴더');source=self.work/'자료.txt';source.write_text('first')
+        current=store.publish(sid,[store.local_candidate(self.pid,source)])
+        self.assertEqual(current,store.publish(sid,[store.local_candidate(self.pid,source)]));self.assertEqual(1,len(store.revisions(sid)))
+        (current/'자료.txt').write_text('manual edit');(current/'추가').mkdir();(current/'추가'/'note.txt').write_text('manual')
+        (current/'빈 폴더').mkdir();source.write_text('second')
+        with self.assertRaises(ShareFolderChanged):store.publish(sid,[store.local_candidate(self.pid,source)])
+        self.assertEqual('manual edit',(current/'자료.txt').read_text());self.assertEqual(1,len(store.revisions(sid)))
+        self.assertEqual(current,store.publish(sid,[store.local_candidate(self.pid,source)],preserve_manual=True))
+        self.assertEqual(['자료.txt'],[p.name for p in current.iterdir()]);self.assertEqual('second',(current/'자료.txt').read_text());self.assertEqual(3,len(store.revisions(sid)))
+        self.assertEqual('manual',store.revisions(sid)[1]['revision_type']);export=store.export_revision(sid,2,self.root)
+        self.assertEqual('manual edit',(export/'자료.txt').read_text());self.assertEqual('manual',(export/'추가'/'note.txt').read_text());self.assertTrue((export/'빈 폴더').is_dir())
+        first=store.export_revision(sid,1,self.root);self.assertEqual('first',(first/'자료.txt').read_text())
+        self.assertEqual(['자료.txt'],store.changes(sid,3)['changed']);self.assertIn('추가/note.txt',store.changes(sid,3)['removed'])
+        panel=SharePanel(self.lib);panel.set_project(self.pid);self.assertEqual('공유용 폴더 업데이트',panel.create_button.text());panel.deleteLater()
+        history=ShareHistoryDialog(store,sid);self.assertEqual(3,history.versions.count());history.deleteLater()
+    def test_legacy_share_folder_is_kept_and_new_updates_use_stable_folder(self):
+        from oi_status_pc.managed_workspace import digest
+        from oi_status_pc.core import now
+        store=ShareRooms(self.lib);sid=store.create(self.pid,'기존');room=store.folder(sid);legacy=room/'공유본 v001';legacy.mkdir();old=legacy/'draft.txt';old.write_text('old')
+        with self.lib.db:self.lib.db.execute('INSERT INTO pc_share_revision(room_id,number,relative_folder,manifest,created_at) VALUES (?,?,?,?,?)',(sid,1,legacy.name,json.dumps([{'export_name':'draft.txt','sha256':digest(old)}]),now()))
+        self.assertEqual(legacy,store.current_location(sid));source=self.work/'draft.txt';source.write_text('new');current=store.publish(sid,[store.local_candidate(self.pid,source)])
+        self.assertEqual('현재 공유본',current.name);self.assertEqual('old',old.read_text());self.assertEqual('old',(store.export_revision(sid,1,self.root)/'draft.txt').read_text());self.assertEqual(2,len(store.revisions(sid)))
+    def test_share_interrupted_swap_recovers_current_without_extra_folder(self):
+        from oi_status_pc.core import uid
+        store=ShareRooms(self.lib);sid=store.create(self.pid,'복구');source=self.work/'a.txt';source.write_text('old');current=store.publish(sid,[store.local_candidate(self.pid,source)]);room=store.folder(sid)
+        previous=store._snapshot(current);stage=room/('.oi-share-stage-'+uid());stage.mkdir();(stage/'a.txt').write_text('new');manifest=store._snapshot(stage);store._archive(stage,manifest)
+        backup=room/('.oi-share-backup-'+uid())
+        with self.lib.db:self.lib.db.execute('INSERT INTO pc_share_pending VALUES (?,?,?,?,?,?,?)',(sid,2,stage.name,backup.name,json.dumps(manifest),json.dumps(previous),1))
+        current.rename(backup);stage.rename(current)  # simulate stop after installing but before DB update
+        self.assertEqual(current,store.current_location(sid));self.assertEqual('new',(current/'a.txt').read_text());self.assertFalse(backup.exists());self.assertEqual(2,len(store.revisions(sid)));self.assertEqual('old',(store.export_revision(sid,1,self.root)/'a.txt').read_text())
     def test_chat_composes_and_revises_single_share_list(self):
         store=ShareRooms(self.lib);sid=store.create(self.pid,'발표 제출');old=self.work/'발표_v1.txt';latest=self.work/'발표_v2.txt';feedback=self.work/'피드백.txt'
         old.write_text('old');latest.write_text('latest');feedback.write_text('feedback')

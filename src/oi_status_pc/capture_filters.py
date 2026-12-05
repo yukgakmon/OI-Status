@@ -18,5 +18,5 @@ def skip_file(path):
 
 def skip_dir(path, excluded):
     path = Path(path)
-    return (path.name in SKIPPED_DIRS or path.is_symlink() or
+    return (path.name in SKIPPED_DIRS or path.name.startswith(('.oi-share-stage-','.oi-share-backup-','.oi-share-export-')) or path.is_symlink() or
             any(path.resolve().is_relative_to(folder) for folder in excluded))
