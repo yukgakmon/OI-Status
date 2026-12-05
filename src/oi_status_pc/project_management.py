@@ -88,6 +88,11 @@ class ProjectManagement:
             guide=install_guidelines(folder)
             with self.db:
                 self.db.execute('INSERT OR REPLACE INTO pc_setting VALUES (?,?)',('oi-guideline:'+str(guide),digest(guide)))
+            from .project_agent import install_project_agent
+            try:install_project_agent(self.lib,project_id)
+            except (OSError,ValueError,RuntimeError):
+                import logging
+                logging.getLogger(__name__).exception('Project AI integration can be retried from Codex shortcut.')
         except Exception:
             with self.db:
                 self.db.execute('DELETE FROM pc_managed_space_path WHERE para_space_id=?', (project_id,))

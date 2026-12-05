@@ -181,6 +181,8 @@ def setup_library(fresh_test=False):
     ai_status.setWordWrap(True)
     ai_layout.addWidget(ai_status)
     ai_layout.addWidget(ai_auto)
+    ai_project=QCheckBox('Codex 작업 중 Project 기록·할 일·Supporter 연동 자동 설정')
+    ai_project.setChecked(not fresh_test);ai_layout.addWidget(ai_project)
     ai_help = QPushButton('Codex 설치 안내 열기')
     ai_help.clicked.connect(lambda: QDesktopServices.openUrl(QUrl('https://developers.openai.com/codex/cli/')))
     ai_layout.addWidget(ai_help)
@@ -197,8 +199,8 @@ def setup_library(fresh_test=False):
         ai_check.setEnabled(True)
         ai_status.setText(message)
         if not available:
-            ai_auto.setChecked(False)
-        ai_auto.setEnabled(available)
+            ai_auto.setChecked(False);ai_project.setChecked(False)
+        ai_auto.setEnabled(available);ai_project.setEnabled(available)
 
     def login_checked(code, exit_status):
         output = bytes(login_probe.readAllStandardOutput())
@@ -270,7 +272,8 @@ def setup_library(fresh_test=False):
                 f'Library: {folder.text()}\nPARA 작업 공간: {workspace.text()}\n'
                 f'살펴볼 폴더: {", ".join(chosen) if chosen else "선택 안 함"}\n'
                 f'제외할 폴더: {excluded}개\n'
-                f'AI 자동 정리: {"Codex 사용" if ai_auto.isChecked() else "사용 안 함"}')
+                f'AI 자동 정리: {"Codex 사용" if ai_auto.isChecked() else "사용 안 함"}\n'
+                f'프로젝트 Codex 연동: {"자동 연결" if ai_project.isChecked() else "사용 안 함"}')
     def go_next():
         if pages.currentIndex() == 3:
             dialog.accept()
@@ -336,6 +339,7 @@ def setup_library(fresh_test=False):
         with closing(sqlite3.connect(location/'library.sqlite3')) as db:
             db.execute("INSERT OR REPLACE INTO pc_setting VALUES ('first_capture','yes')")
             db.execute("INSERT OR REPLACE INTO pc_setting VALUES ('codex_auto_consent',?)",('yes' if ai_auto.isChecked() else 'no',))
+            db.execute("INSERT OR REPLACE INTO pc_setting VALUES ('codex_project_consent',?)",('yes' if ai_project.isChecked() else 'no',))
             db.execute("INSERT OR REPLACE INTO pc_setting VALUES ('managed_workspace_root',?)",(str(managed),))
             db.commit()
         if not fresh_test and sys.platform == 'win32' and login_auto.isChecked():

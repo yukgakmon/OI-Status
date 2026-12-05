@@ -127,7 +127,7 @@ class ProjectWorkspaceTest(unittest.TestCase):
         with self.lib.db:self.ws.work.propose_question(rid,'Why did this change?',pid)
         dlg=ProjectManagementDialog(self.lib,selected_project=pid)
         try:
-            self.assertEqual(4,dlg.tabs.count())
+            self.assertEqual(5,dlg.tabs.count())
             self.assertEqual('진행 상황',dlg.tabs.tabText(0))
             self.assertEqual('작업 자료',dlg.tabs.tabText(1))
             self.assertEqual('변화 기록',dlg.tabs.tabText(2))

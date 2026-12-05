@@ -53,6 +53,7 @@ class WorkRecords:
           WHERE re.record_id=? AND g.state='committed' ORDER BY e.occurred_at LIMIT 1''',(record_id,)).fetchone()
         if not evidence or evidence['kind']=='manual': return []
         path=Path(json.loads(evidence['value'])['path'])
+        if '공유·제출' in path.parts and any(part.startswith('공유본 v') for part in path.parts):return []
         if path.name=='AGENTS.md' and self.db.execute("SELECT 1 FROM pc_setting WHERE key=?",('oi-guideline:'+str(path),)).fetchone(): return []
         agent=path.parent.name==AGENT_LOG_DIR and path.suffix.lower()=='.json'
         units=[]

@@ -17,12 +17,14 @@ def save(lib,sid,title,state):
     with lib.db:
         lib.db.execute('INSERT OR REPLACE INTO pc_search_session VALUES (?,?,?)',(sid,title,json.dumps(state,ensure_ascii=False)))
 
-def retrieve(home,history):
+def retrieve(home,history,share_title=None):
     reader=CapturedLibrary(home)
     cli=resolve_codex()
     if not cli:raise RuntimeError('Codex CLI 실행 파일을 찾지 못했습니다.')
     fields={k:{'type':'string'} for k in ('record_id','commit','group','reason')}
     schema={'type':'object','properties':{'answer':{'type':'string'},'results':{'type':'array','items':{'type':'object','properties':fields,'required':list(fields),'additionalProperties':False}}},'required':['answer','results'],'additionalProperties':False}
+    if share_title is not None:
+        schema['properties']['title']={'type':'string'};schema['required'].append('title')
     from .prompt_text import load_prompt
     prompt=load_prompt("05_자료찾기.md") + (
         "\n현재 응답 계약은 answer와 results다. results 항목은 record_id, commit, group, reason 문자열이다. "
@@ -30,6 +32,8 @@ def retrieve(home,history):
         "검색 결과 기록은 반드시 search_context에서 조회한 실제 ID와 commit을 사용하라. "
         "필요할 때 원본을 읽고, 검색 인덱스만 읽었으면 원문을 읽었다고 주장하지 마라. "
         "최대 20건. MCP 도구만 사용하라.\n" + json.dumps(history,ensure_ascii=False))
+    if share_title is not None:
+        prompt+='\n공유용 자료 찾기입니다. 현재 공유 목적: '+json.dumps(share_title,ensure_ascii=False)+'\n응답 title은 공유할 자료의 맥락을 한 줄 35자 안팎으로 요약하세요. 기존 선택을 임의로 교체하지 마세요.'
     with tempfile.TemporaryDirectory() as scratch:
         base=Path(scratch)
         (base/'schema.json').write_text(json.dumps(schema),encoding='utf-8')

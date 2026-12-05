@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
 from .project_management import ProjectManagement, work_day
 from .project_workspace import ProjectWorkspace, TEMPLATES
 from .manual_work import create_requested, import_reference, ai_reference_categories, role_folder
+from .continuation_view import WorkProductDialog, SharePanel
 
 
 ROW_SUBTITLE = int(Qt.ItemDataRole.UserRole) + 1
@@ -246,9 +247,12 @@ class ProjectManagementDialog(QDialog):
         self._make_tasks_and_journal()
         self._make_changes()
         self._make_supporter()
+        self.share_panel=SharePanel(library,self);self.tabs.addTab(self.share_panel,'공유용 자료 만들기')
         self.reload_projects(selected_project)
 
     def closeEvent(self,event):
+        if hasattr(self,'share_panel') and self.share_panel.task and self.share_panel.task.isRunning():
+            QMessageBox.information(self,'공유 자료 찾는 중','완료 뒤 닫아주세요.');event.ignore();return
         if getattr(self,'reference_worker',None) and self.reference_worker.isRunning():
             QMessageBox.information(self,'참고 파일 분류 중','완료 뒤 닫아주세요.');event.ignore();return
         super().closeEvent(event)
@@ -628,6 +632,8 @@ class ProjectManagementDialog(QDialog):
         self.is_project=kind['kind']=='Project'
         self.tabs.setTabEnabled(1,not self.archived)
         self.tabs.setTabEnabled(3,not self.archived)
+        self.tabs.setTabEnabled(4,not self.archived and self.is_project)
+        self.share_panel.set_project(self.project_id if self.is_project and not self.archived else None)
         self.project_menu.setVisible(self.is_project)
         self.confirm_start.setVisible(self.is_project and not self.archived)
         self.confirm_start.setText('목표 수정' if profile else '기존 목표 확인')
@@ -642,6 +648,10 @@ class ProjectManagementDialog(QDialog):
         try:
             folder = self.service.project_folder(self.project_id) if not self.archived else None
             if folder is None: raise ValueError('종료된 프로젝트는 다시 시작한 뒤 작업하세요.')
+            if self.is_project:
+                from .project_agent import install_project_agent
+                try:install_project_agent(self.service.lib,self.project_id)
+                except (OSError,ValueError,RuntimeError):pass  # Retry explicitly from Codex shortcut.
             self.path_label.setText('작업 폴더 · '+folder.name); self.path_label.setToolTip(str(folder))
             self.file_model.setRootPath(str(folder))
             self.file_tree.setRootIndex(self.file_model.index(str(folder)))
@@ -779,16 +789,20 @@ class ProjectManagementDialog(QDialog):
             cli=resolve_codex()
             if not cli:raise ValueError('설정에서 Codex CLI를 설치·로그인한 뒤 이용하세요.')
             root=self.service.project_folder(self.project_id)
-            subprocess.Popen([cli.executable,'-C',str(root)],cwd=str(root),env=cli.env,creationflags=getattr(subprocess,'CREATE_NEW_CONSOLE',0))
-        except (OSError,ValueError) as exc:QMessageBox.warning(self,'Codex 바로가기',str(exc))
+            from .project_agent import consent,install_project_agent,inline_config
+            enabled=consent(self.service.db)
+            if not enabled:
+                enabled=QMessageBox.question(self,'프로젝트 AI 연결','Codex에서 현재 프로젝트 기록·할 일·Supporter·연결 Resource를 사용할 수 있게 프로젝트 전용 스킬과 MCP를 자동 설정할까요? 원본과 전역 설정은 바꾸지 않습니다.')==QMessageBox.StandardButton.Yes
+                if enabled:
+                    with self.service.db:self.service.db.execute("INSERT OR REPLACE INTO pc_setting VALUES ('codex_project_consent','yes')")
+            args=[cli.executable,'-C',str(root)]
+            if enabled and install_project_agent(self.service.lib,self.project_id):args+=['-c',inline_config(self.service.lib,self.project_id)]
+            subprocess.Popen(args,cwd=str(root),env=cli.env,creationflags=getattr(subprocess,'CREATE_NEW_CONSOLE',0))
+        except (OSError,ValueError,RuntimeError) as exc:QMessageBox.warning(self,'Codex 바로가기',str(exc))
 
     def open_work_folder(self):
         if not self.project_id or getattr(self,'archived',False):return
-        try:
-            root=self.service.project_folder(self.project_id)
-            legacy=any(x.name not in ('작업','참고자료','공유·제출','AGENTS.md') and not x.name.startswith('.') for x in root.iterdir())
-            target=role_folder(self.service,self.project_id,'작업') if (root/'작업').exists() and not legacy else root
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+        try:WorkProductDialog(self.service.lib,self.project_id,self).exec()
         except (OSError,ValueError) as exc:QMessageBox.warning(self,'작업 이어가기',str(exc))
 
     def open_folder(self):

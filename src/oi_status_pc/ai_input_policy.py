@@ -72,6 +72,10 @@ def classify(row, context, ignored=None):
                                  name != '.env.example') or
             suffix in SECRET_SUFFIXES):
         action, reason = 'local_only', 'secret_or_credential_candidate'
+    elif (name=='config.toml' and '.codex' in parents) or ('oi-status-project' in parents and '.agents' in parents):
+        action, reason = 'local_only', 'project_agent_configuration'
+    elif '공유·제출' in parents and any(part.startswith('공유본 v') for part in parents):
+        action, reason = 'local_only', 'generated_share_copy'
     elif suffix == '.user' or name.endswith('.filelistabsolute.txt') or ('.idea' in parents and name in {
             'workspace.xml', 'tasks.xml', 'shelf.xml', 'usage.statistics.xml'}):
         action, reason = 'local_only', 'personal_ide_state_candidate'

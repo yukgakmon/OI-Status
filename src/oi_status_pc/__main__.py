@@ -639,8 +639,37 @@ class Window(QMainWindow):
             self._update_floating_actions()
         self.float_toggle.toggled.connect(toggle)
         settings.addAction('현재 페이지 스크랩',self.scrap_current_page)
+        settings.addAction('Codex 프로젝트 연동 켜기·끄기', self.toggle_project_agent)
+        self.agent_timer=QTimer(self);self.agent_timer.setInterval(2500);self.agent_timer.timeout.connect(self.poll_project_agent)
+        self._agent_capture_attempted=False;self._agent_capture_inflight=False
+        if not self.capture_only:self.agent_timer.start()
         self.foreground_timer=QTimer(self);self.foreground_timer.setInterval(200);self.foreground_timer.timeout.connect(self._track_browser_focus)
         self._update_floating_actions()
+
+    def toggle_project_agent(self):
+        from .project_agent import consent,install_project_agent
+        enabled=not consent(self.lib.db)
+        text='현재 Project에 한해 Codex MCP에서 기록·할 일·Supporter·Resource를 조회하고 요청을 등록할까요?' if enabled else '프로젝트 MCP 조회와 요청 처리를 중지할까요? 이미 작성된 기록은 보존합니다.'
+        if QMessageBox.question(self,'Codex 프로젝트 연동',text)!=QMessageBox.StandardButton.Yes:return
+        with self.lib.db:self.lib.db.execute("INSERT OR REPLACE INTO pc_setting VALUES ('codex_project_consent',?)",('yes' if enabled else 'no',))
+        if enabled and self.project_dialog.project_id:
+            try:install_project_agent(self.lib,self.project_dialog.project_id)
+            except (OSError,RuntimeError,ValueError) as exc:self.statusBar().showMessage(str(exc));return
+        self.statusBar().showMessage('Codex 프로젝트 연동 '+('켜짐' if enabled else '꺼짐'))
+
+    def poll_project_agent(self):
+        if self._closed or self.capture_only or (self.worker and self.worker.isRunning()):return
+        if getattr(self.project_dialog,'reference_worker',None) and self.project_dialog.reference_worker.isRunning():return
+        from .project_agent import consent,drain_requests
+        if not consent(self.lib.db):return
+        count=drain_requests(self.lib)
+        if count:
+            self.statusBar().showMessage(f'Codex 연결 요청 {count}개 처리')
+            if self.project_dialog.project_id:self.project_dialog.reload_progress();self.project_dialog.reload_units()
+            else:self.project_dialog.reload_aggregate()
+            self._agent_capture_attempted=False
+        if not self._agent_capture_attempted and self.lib.db.execute("SELECT 1 FROM pc_setting WHERE key='agent_checkpoint_pending'").fetchone():
+            self._agent_capture_attempted=True;self._agent_capture_inflight=True;self.capture('manual')
 
     def changeEvent(self,event):
         super().changeEvent(event)
@@ -913,6 +942,10 @@ class Window(QMainWindow):
         if self._closed: return
         task_tag=getattr(self,'task_tag',None)
         self.task_tag=None
+        if getattr(self,'_agent_capture_inflight',False) and task_tag=='capture':
+            self._agent_capture_inflight=False
+            if not message.startswith('실패:'):
+                with self.lib.db:self.lib.db.execute("DELETE FROM pc_setting WHERE key='agent_checkpoint_pending'")
         if getattr(self,'collection_progress',None):
             self.collection_progress.close()
             self.collection_progress=None
@@ -1856,12 +1889,14 @@ class Window(QMainWindow):
             QMessageBox.information(self,'자료찾기 진행 중','검색이 끝난 뒤 닫아주세요.');event.ignore();return
         if self.worker and self.worker.isRunning():
             QMessageBox.information(self,'처리 중','현재 작업이 끝난 뒤 닫아주세요.');event.ignore();return
+        if self.project_dialog.share_panel.task and self.project_dialog.share_panel.task.isRunning():
+            QMessageBox.information(self,'공유 자료 찾는 중','완료 뒤 닫아주세요.');event.ignore();return
         if getattr(self,'browser_page_task',None) and self.browser_page_task.isRunning():
             QMessageBox.information(self,'페이지 확인 중','완료 뒤 닫아주세요.');event.ignore();return
         if getattr(self.project_dialog,'reference_worker',None) and self.project_dialog.reference_worker.isRunning():
             QMessageBox.information(self,'참고 파일 분류 중','완료 뒤 닫아주세요.');event.ignore();return
         self._closed=True
-        if hasattr(self,'floating'):self.foreground_timer.stop();self.floating.close()
+        if hasattr(self,'floating'):self.foreground_timer.stop();self.agent_timer.stop();self.floating.close()
         if sys.platform=='win32':
             if self.hotkey:
                 ctypes.windll.user32.UnregisterHotKey(wintypes.HWND(int(self.winId())), 1734)
