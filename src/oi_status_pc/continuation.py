@@ -109,6 +109,45 @@ class ShareRooms:
         reader=CapturedLibrary(self.lib.home); source=reader.source(rid)
         if source['commit']!=commit:raise ValueError('원본 기록 버전을 확인하세요.')
         return {'kind':'captured','record_id':rid,'commit':commit,'name':Path(source['path']).name}
+    def draft_context(self,pid,selected,limit=120):
+        root=self.pm.project_folder(pid);groups=WorkProducts(self.lib).list(pid);paths=[];seen=set()
+        from .ai_input_policy import SECRET_NAMES, SECRET_SUFFIXES
+        def add(path,label,product=None):
+            name=Path(path).name.casefold()
+            if name.startswith('.') or name in SECRET_NAMES or Path(name).suffix in SECRET_SUFFIXES:return
+            if path not in seen and len(paths)<limit:
+                seen.add(path);paths.append({'id':f'local:{len(paths)}','path':path,'name':Path(path).name,'role':label,'work_product':product['name'] if product else None,'is_latest':bool(product and path==product['latest']['path'])})
+        # Offer actual current/newest working versions first and then remaining versions.
+        for g in groups:
+            add(g['current']['path'],'현재 작업',g);add(g['latest']['path'],'최신 버전',g)
+        for g in groups:
+            for m in g['members']:add(m['path'],'이전 버전',g)
+        reference=root/'참고자료'
+        if reference.is_dir():
+            for base,dirs,files in os.walk(reference,followlinks=False):
+                base=Path(base);dirs[:]=[d for d in dirs if not d.startswith('.') and not skip_dir(base/d,())]
+                for name in files:
+                    if not skip_file(base/name):add((base/name).relative_to(root).as_posix(),'참고자료')
+                if len(paths)>=limit:break
+        return {'existing':[dict(id=f'existing:{i}',name=item['name'],path=item.get('path'),record_id=item.get('record_id'),commit=item.get('commit')) for i,item in enumerate(selected)],'local':paths}
+    def resolve_draft(self,pid,previous,context,result):
+        """Resolve model IDs to verified current-project files or captured versions, never arbitrary paths."""
+        if not isinstance(result,dict) or not isinstance(result.get('selection'),list):raise ValueError('공유 자료 목록 응답을 확인하지 못했습니다.')
+        selection=result['selection']
+        if len(selection)>100 or any(not isinstance(x,str) for x in selection) or len(set(selection))!=len(selection):raise ValueError('공유 자료 목록이 올바르지 않습니다.')
+        existing={f'existing:{i}':item for i,item in enumerate(previous)}
+        local={r['id']:r for r in context['local']}
+        captured={'record:'+r['record_id']:r for r in result.get('results',[])}
+        out=[];keys=set()
+        for key in selection:
+            if key in existing:item=existing[key]
+            elif key in local:item=self.local_candidate(pid,self.pm.project_folder(pid)/local[key]['path'])
+            elif key in captured:
+                r=captured[key];item=self.captured_candidate(r['record_id'],r['commit'])
+            else:raise ValueError('AI가 확인되지 않은 자료를 선택했습니다.')
+            identity=(item['kind'],item.get('path'),item.get('record_id'),item.get('commit'))
+            if identity not in keys:out.append(item);keys.add(identity)
+        return out
     def publish(self,sid,selections):
         row=self.room(sid);folder=self.folder(sid)
         if not selections:raise ValueError('공유할 자료를 하나 이상 선택하세요.')

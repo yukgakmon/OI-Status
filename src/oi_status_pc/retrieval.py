@@ -17,7 +17,7 @@ def save(lib,sid,title,state):
     with lib.db:
         lib.db.execute('INSERT OR REPLACE INTO pc_search_session VALUES (?,?,?)',(sid,title,json.dumps(state,ensure_ascii=False)))
 
-def retrieve(home,history,share_title=None):
+def retrieve(home,history,share_title=None,share_context=None):
     reader=CapturedLibrary(home)
     cli=resolve_codex()
     if not cli:raise RuntimeError('Codex CLI 실행 파일을 찾지 못했습니다.')
@@ -25,6 +25,8 @@ def retrieve(home,history,share_title=None):
     schema={'type':'object','properties':{'answer':{'type':'string'},'results':{'type':'array','items':{'type':'object','properties':fields,'required':list(fields),'additionalProperties':False}}},'required':['answer','results'],'additionalProperties':False}
     if share_title is not None:
         schema['properties']['title']={'type':'string'};schema['required'].append('title')
+        if share_context is not None:
+            schema['properties']['selection']={'type':'array','items':{'type':'string'}};schema['required'].append('selection')
     from .prompt_text import load_prompt
     prompt=load_prompt("05_자료찾기.md") + (
         "\n현재 응답 계약은 answer와 results다. results 항목은 record_id, commit, group, reason 문자열이다. "
@@ -34,6 +36,8 @@ def retrieve(home,history,share_title=None):
         "최대 20건. MCP 도구만 사용하라.\n" + json.dumps(history,ensure_ascii=False))
     if share_title is not None:
         prompt+='\n공유용 자료 찾기입니다. 현재 공유 목적: '+json.dumps(share_title,ensure_ascii=False)+'\n응답 title은 공유할 자료의 맥락을 한 줄 35자 안팎으로 요약하세요. 기존 선택을 임의로 교체하지 마세요.'
+        if share_context is not None:
+            prompt+='\n공유용 자료 목록을 대화로 직접 구성합니다. selection은 이번 요청을 반영한 전체 선택 목록이며 기존 자료는 existing:N, 현재 프로젝트 파일은 local:N, 새로 검색한 보존 기록은 record:record_id로 표시합니다. 아래 제공된 ID와 검색 결과 ID만 사용합니다. 새 검색 기록만 results에 함께 반환합니다. 기존 자료는 사용자의 요청에 따라 유지·제외·교체할 수 있으나 관계가 불명확하면 그대로 두고 질문하세요. 오류나 검색 결과 없음은 기존 선택을 비우는 이유가 아닙니다. 최신 버전 요청에는 목록의 실제 버전 근거를 활용하세요. 원본 저장·외부 공유는 하지 않습니다. 로컬 파일명만 확인한 경우 본문을 읽었다고 주장하지 마세요.\n'+json.dumps(share_context,ensure_ascii=False)
     with tempfile.TemporaryDirectory() as scratch:
         base=Path(scratch)
         (base/'schema.json').write_text(json.dumps(schema),encoding='utf-8')

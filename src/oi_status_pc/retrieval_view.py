@@ -10,10 +10,10 @@ from .core import uid
 
 class SearchTask(QThread):
     done=Signal(object,str)
-    def __init__(self,home,history,parent,share_title=None):
-        super().__init__(parent);self.home=home;self.history=history;self.share_title=share_title
+    def __init__(self,home,history,parent,share_title=None,share_context=None):
+        super().__init__(parent);self.home=home;self.history=history;self.share_title=share_title;self.share_context=share_context
     def run(self):
-        try:self.done.emit(retrieval.retrieve(self.home,self.history,share_title=self.share_title) if self.share_title is not None else retrieval.retrieve(self.home,self.history),'')
+        try:self.done.emit(retrieval.retrieve(self.home,self.history,share_title=self.share_title,share_context=self.share_context) if self.share_title is not None else retrieval.retrieve(self.home,self.history),'')
         except Exception as exc:self.done.emit(None,str(exc))
 
 class SearchGraph(QGraphicsView):

@@ -4,7 +4,7 @@ from pathlib import Path
 from html import escape
 from PySide6.QtCore import Qt,QUrl
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import (QWidget,QDialog,QVBoxLayout,QHBoxLayout,QSplitter,QLabel,QPushButton,QListWidget,QListWidgetItem,QTextBrowser,QLineEdit,QInputDialog,QFileDialog,QMessageBox)
+from PySide6.QtWidgets import (QWidget,QDialog,QVBoxLayout,QHBoxLayout,QSplitter,QLabel,QPushButton,QListWidget,QListWidgetItem,QTextBrowser,QLineEdit,QInputDialog,QFileDialog,QMessageBox,QMenu)
 from .continuation import WorkProducts,ShareRooms
 from .manual_work import role_folder
 from .retrieval_view import SearchTask
@@ -79,22 +79,33 @@ class WorkProductDialog(QDialog):
 class SharePanel(QWidget):
     def __init__(self,lib,parent=None):
         super().__init__(parent);self.lib=lib;self.store=ShareRooms(lib);self.pid=None;self.sid=None;self.task=None;self.pending_sid=None
-        layout=QVBoxLayout(self);layout.addWidget(QLabel('공유 목적마다 하나의 채팅방과 하나의 폴더를 사용합니다. 이전 공유본은 그대로 보존됩니다.'))
+        self.pending_previous=[];self.pending_context=None
+        layout=QVBoxLayout(self);layout.setContentsMargins(4,12,4,4);layout.setSpacing(12)
         split=QSplitter();layout.addWidget(split,1)
-        left=QWidget();ls=QVBoxLayout(left);split.addWidget(left)
-        for text,action in [('＋ 새 공유 채팅방',self.new),('기존 공유 폴더 연결',lambda:self.new(existing=True)),('채팅방 제목 변경',self.rename)]:
-            b=QPushButton(text);b.clicked.connect(action);ls.addWidget(b)
-        self.rooms=QListWidget();ls.addWidget(self.rooms);self.rooms.currentItemChanged.connect(self.load)
-        center=QWidget();cs=QVBoxLayout(center);split.addWidget(center)
-        self.chat=QTextBrowser();cs.addWidget(self.chat,1);self.input=QLineEdit();self.input.setPlaceholderText('예: 교수님에게 보낼 발표자료와 피드백만 모아줘');self.input.returnPressed.connect(self.ask);cs.addWidget(self.input)
-        self.send=QPushButton('자료 찾아줘');self.send.clicked.connect(self.ask);cs.addWidget(self.send)
-        cs.addWidget(QLabel('AI가 찾은 자료 · 선택하여 추가'));self.candidates=QListWidget();cs.addWidget(self.candidates,1);self.candidates.itemDoubleClicked.connect(lambda _:self.add_ai())
-        b=QPushButton('선택 자료 추가');b.clicked.connect(self.add_ai);cs.addWidget(b)
-        right=QWidget();rs=QVBoxLayout(right);split.addWidget(right);rs.addWidget(QLabel('공유본에 담을 자료'))
+        left=QWidget();ls=QVBoxLayout(left);ls.setContentsMargins(0,0,8,0);split.addWidget(left)
+        header=QHBoxLayout();ls.addLayout(header);header.addWidget(QLabel('공유 채팅방'),1)
+        self.room_menu=QPushButton('···');self.room_menu.setObjectName('quiet');room_menu=QMenu(self.room_menu)
+        room_menu.addAction('기존 공유 폴더 연결',lambda:self.new(existing=True));room_menu.addAction('채팅방 제목 변경',self.rename);room_menu.addSeparator();room_menu.addAction('최근 공유본 폴더 열기',self.open_latest);room_menu.addAction('전체 공유 이력 폴더 열기',self.open_room);self.room_menu.setMenu(room_menu);header.addWidget(self.room_menu)
+        self.new_button=QPushButton('+ 새 채팅방');self.new_button.setObjectName('quiet');self.new_button.clicked.connect(self.new);ls.addWidget(self.new_button)
+        self.rooms=QListWidget();ls.addWidget(self.rooms,1);self.rooms.currentItemChanged.connect(self.load)
+        center=QWidget();cs=QVBoxLayout(center);cs.setContentsMargins(8,0,8,0);split.addWidget(center)
+        self.room_title=QLabel('어떤 자료를 공유할까요?');self.room_title.setObjectName('section');self.room_title.setWordWrap(True);cs.addWidget(self.room_title)
+        self.chat=QTextBrowser();cs.addWidget(self.chat,1)
+        self.input=QLineEdit();self.input.setPlaceholderText('예: 교수님께 보낼 최신 발표자료와 피드백을 모아줘');self.input.returnPressed.connect(self.ask)
+        compose=QHBoxLayout();compose.addWidget(self.input,1);self.send=QPushButton('보내기');self.send.clicked.connect(self.ask);compose.addWidget(self.send);cs.addLayout(compose)
+        right=QWidget();rs=QVBoxLayout(right);rs.setContentsMargins(8,0,0,0);split.addWidget(right)
+        right_title=QHBoxLayout();rs.addLayout(right_title);self.selection_title=QLabel('공유할 자료');self.selection_title.setObjectName('section');right_title.addWidget(self.selection_title,1)
+        self.files_menu=QPushButton('···');self.files_menu.setObjectName('quiet');files_menu=QMenu(self.files_menu);files_menu.addAction('직접 파일 추가',self.add_local);files_menu.addAction('선택 자료 제외',self.remove);files_menu.addAction('최신 작업 버전 확인',self.refresh_selected);self.files_menu.setMenu(files_menu);right_title.addWidget(self.files_menu)
         self.selected=QListWidget();rs.addWidget(self.selected,1)
-        for text,action in [('직접 파일 추가',self.add_local),('선택 자료 제외',self.remove),('최신 작업 버전 확인',self.refresh_selected),('새 공유본 만들기',self.publish),('최근 공유본 폴더 열기',self.open_latest),('채팅방 폴더 열기',self.open_room)]:
-            b=QPushButton(text);b.clicked.connect(action);rs.addWidget(b)
-        self.status=QLabel();self.status.setWordWrap(True);rs.addWidget(self.status);split.setSizes([215,450,260])
+        self.selected.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu);self.selected.customContextMenuRequested.connect(self.selected_menu)
+        self.status=QLabel();self.status.setObjectName('muted');self.status.setWordWrap(True);rs.addWidget(self.status)
+        self.create_button=QPushButton('공유용 폴더 만들기');self.create_button.setObjectName('primary');self.create_button.clicked.connect(self.publish);rs.addWidget(self.create_button)
+        split.setSizes([180,500,310]);split.setStretchFactor(1,2);split.setStretchFactor(2,1)
+    def selected_menu(self,pos):
+        if self.selected.itemAt(pos):self.selected.setCurrentItem(self.selected.itemAt(pos))
+        menu=QMenu(self.selected);menu.addAction('직접 파일 추가',self.add_local)
+        if self.selected.currentItem():menu.addAction('이 자료 제외',self.remove)
+        menu.exec(self.selected.viewport().mapToGlobal(pos))
     def set_project(self,pid):
         self.pid=pid;self.sid=None;self.reload_rooms()
     def reload_rooms(self,selected=None):
@@ -109,26 +120,32 @@ class SharePanel(QWidget):
         self.sid=item.data(ROLE) if item else None;self.render()
     def state(self):return json.loads(self.store.room(self.sid)['payload']) if self.sid else {'turns':[],'selected':[]}
     def render(self):
-        state=self.state();self.chat.clear();self.candidates.clear();self.selected.clear();self.status.clear()
+        state=self.state();self.chat.clear();self.selected.clear();self.status.clear()
+        self.room_title.setText(self.store.room(self.sid)['title'] if self.sid else '어떤 자료를 공유할까요?')
+        if not state['turns']:
+            self.chat.setHtml('<p>어떤 자료를 모으고 싶은지 이야기해 주세요.</p><p>예: 이번 발표의 최신 PPT와 교수님 피드백을 모아줘.</p>')
         for turn in state['turns']:
-            self.chat.append(escape(('나: ' if turn['role']=='user' else '자료 찾아주기: ')+turn['text']).replace('\n','<br>'))
-        for raw in next((t.get('results',[]) for t in reversed(state['turns']) if t['role']=='assistant'),[]):
-            try:
-                item=self.store.captured_candidate(raw['record_id'],raw['commit']);i=QListWidgetItem(item['name']+' · '+raw.get('reason',''));i.setData(ROLE,item);self.candidates.addItem(i)
-            except (ValueError,OSError):continue
+            self.chat.append(escape(('나: ' if turn['role']=='user' else 'OI: ')+turn['text']).replace('\n','<br>'))
         for item in state['selected']:
-            i=QListWidgetItem(item['name']+(' · 저장 버전' if item['kind']=='captured' else ' · 작업 파일'));i.setData(ROLE,item);self.selected.addItem(i)
+            i=QListWidgetItem(item['name']+(' · 저장 버전' if item['kind']=='captured' else ' · 작업 파일'));i.setData(ROLE,item);i.setToolTip(item.get('path') or item.get('commit',''));self.selected.addItem(i)
+        self.selection_title.setText(f"공유할 자료 · {len(state['selected'])}개")
+        busy=bool(self.task and self.task.isRunning())
         if self.sid:
-            revs=self.store.revisions(self.sid);self.status.setText(f'공유본 {len(revs)}개 생성됨 · 이전 공유본은 보존됩니다.')
-        self.send.setEnabled(bool(self.sid) and not (self.task and self.task.isRunning()))
+            revs=self.store.revisions(self.sid);self.status.setText(f'이전 공유본 {len(revs)}개 보존됨' if revs else '아직 공유본을 만들지 않았어요.')
+        else:self.status.setText('대화하면 자료가 여기에 모입니다.')
+        self.send.setEnabled(bool(self.pid) and not busy);self.input.setEnabled(bool(self.pid) and not busy)
+        self.new_button.setEnabled(bool(self.pid));self.room_menu.setEnabled(bool(self.pid));self.files_menu.setEnabled(bool(self.sid) and not busy)
+        self.create_button.setEnabled(bool(self.sid and state['selected']) and not busy)
     def new(self,checked=False,existing=False):
         if not self.pid:return
-        title,ok=QInputDialog.getText(self,'공유 채팅방','어떤 자료를 공유하나요?')
-        if not ok or not title.strip():return
         try:
-            path=QFileDialog.getExistingDirectory(self,'기존 공유 폴더',str(role_folder(self.store.pm,self.pid,'공유·제출'))) if existing else None
-            if existing and not path:return
-            sid=self.store.create(self.pid,title,path);self.reload_rooms(sid)
+            if existing:
+                path=QFileDialog.getExistingDirectory(self,'기존 공유 폴더',str(role_folder(self.store.pm,self.pid,'공유·제출')))
+                if not path:return
+                title=Path(path).name
+            else:
+                path=None;title='새 공유 자료'
+            sid=self.store.create(self.pid,title,path);self.reload_rooms(sid);self.input.setFocus()
         except (OSError,ValueError) as exc:QMessageBox.warning(self,'공유 채팅방',str(exc))
     def rename(self):
         if not self.sid:return
@@ -136,41 +153,54 @@ class SharePanel(QWidget):
         if ok and title.strip():
             state=self.state();state['auto_title']=False;self.store.update(self.sid,state,title);self.reload_rooms(self.sid)
     def ask(self):
-        if not self.sid or not self.input.text().strip() or (self.task and self.task.isRunning()):return
+        if not self.pid or not self.input.text().strip() or (self.task and self.task.isRunning()):return
         setting=self.lib.db.execute("SELECT value FROM pc_setting WHERE key='codex_auto_consent'").fetchone()
         if not setting or setting[0]!='yes':
-            if QMessageBox.question(self,'AI 자료 찾기','동의 범위의 Library 자료를 Codex로 찾아 공유용 후보를 만들까요?')!=QMessageBox.StandardButton.Yes:return
-        state=self.state();state['turns'].append({'role':'user','text':self.input.text().strip()});self.store.update(self.sid,state);self.input.clear();self.pending_sid=self.sid
+            if QMessageBox.question(self,'AI 자료 찾기','현재 프로젝트의 파일 목록과 동의 범위의 Library 기록을 Codex에 전달해 공유 목록을 구성할까요?')!=QMessageBox.StandardButton.Yes:return
+        text=self.input.text().strip()
+        try:
+            if not self.sid:
+                sid=self.store.create(self.pid,' '.join(text.split())[:60]);self.reload_rooms(sid)
+            state=self.state();context=self.store.draft_context(self.pid,state['selected'])
+        except (OSError,ValueError) as exc:QMessageBox.warning(self,'공유 자료',str(exc));return
+        state['turns'].append({'role':'user','text':text});self.store.update(self.sid,state);self.input.clear();self.pending_sid=self.sid
+        self.pending_previous=list(state['selected']);self.pending_context=context
         history=[dict(role=t['role'],text=t['text']) for t in state['turns']]
-        self.task=SearchTask(self.lib.home,history,self,share_title=self.store.room(self.sid)['title']);self.task.done.connect(self.done);self.task.start();self.render();self.status.setText('공유 목적에 맞는 자료 찾는 중…')
+        self.task=SearchTask(self.lib.home,history,self,share_title=self.store.room(self.sid)['title'],share_context=context)
+        self.task.done.connect(self.done);self.task.finished.connect(self.render);self.task.start();self.render();self.status.setText('공유 자료 목록 구성 중…')
     def done(self,result,error):
         sid=self.pending_sid;self.pending_sid=None
         if not sid:return
-        row=self.store.room(sid);state=json.loads(row['payload']);state['turns'].append({'role':'assistant','text':error or result['answer'],'results':result['results'] if result else []})
-        title=None
-        if result and state.get('auto_title') and result.get('title','').strip():
-            title=' '.join(result['title'].split())[:80];state['auto_title']=False
-        self.store.update(sid,state,title)
+        row=self.store.room(sid);state=json.loads(row['payload']);title=None
+        message=error or (result['answer'] if result else '공유 자료를 확인하지 못했습니다.')
+        if result and not error:
+            try:
+                if state['selected']!=self.pending_previous:raise ValueError('대화 중 선택 목록을 수정했습니다. 기존 목록을 보존합니다.')
+                proposed=self.store.resolve_draft(row['project_id'],self.pending_previous,self.pending_context,result)
+                state['selected']=proposed
+                if state.get('auto_title') and result.get('title','').strip():
+                    title=' '.join(result['title'].split())[:80];state['auto_title']=False
+                message+=f"\n공유 목록에 {len(proposed)}개 자료를 준비했습니다."
+            except (ValueError,OSError,KeyError) as exc:message=str(exc)+' 기존 선택 목록은 유지했습니다.'
+        state['turns'].append({'role':'assistant','text':message,'results':result.get('results',[]) if result else []})
+        self.store.update(sid,state,title);self.pending_previous=[];self.pending_context=None
+        # Thread's result may arrive before its finished signal; UI becomes available there.
         if self.sid==sid:self.reload_rooms(sid)
-        else:self.send.setEnabled(bool(self.sid))
-    def add_ai(self):
-        item=self.candidates.currentItem()
-        if not item or not self.sid:return
-        self.add(item.data(ROLE))
+        else:self.render()
     def add(self,item):
         state=self.state();key=lambda x:(x['kind'],x.get('path'),x.get('record_id'),x.get('commit'))
         if not any(key(x)==key(item) for x in state['selected']):state['selected'].append(item);self.store.update(self.sid,state);self.render()
     def add_local(self):
-        if not self.sid:return
+        if not self.sid or (self.task and self.task.isRunning()):return
         names,_=QFileDialog.getOpenFileNames(self,'프로젝트 파일 선택',str(self.store.pm.project_folder(self.pid)))
         for name in names:
             try:self.add(self.store.local_candidate(self.pid,name))
             except (OSError,ValueError) as exc:QMessageBox.warning(self,'공유 파일',str(exc))
     def remove(self):
-        if not self.sid or self.selected.currentRow()<0:return
+        if not self.sid or self.selected.currentRow()<0 or (self.task and self.task.isRunning()):return
         state=self.state();state['selected'].pop(self.selected.currentRow());self.store.update(self.sid,state);self.render()
     def refresh_selected(self):
-        if not self.sid:return
+        if not self.sid or (self.task and self.task.isRunning()):return
         state=self.state();prods=WorkProducts(self.lib).list(self.pid);changed=[]
         for i,item in enumerate(state['selected']):
             if item['kind']!='local':continue
@@ -185,7 +215,7 @@ class SharePanel(QWidget):
             for index,new,_ in changed:state['selected'][index]=new
             self.store.update(self.sid,state);self.render()
     def publish(self):
-        if not self.sid:return
+        if not self.sid or (self.task and self.task.isRunning()):return
         try:path=self.store.publish(self.sid,self.state()['selected']);self.render();self.status.setText('새 공유본 생성: '+path.name);QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
         except (OSError,ValueError,KeyError,RuntimeError) as exc:QMessageBox.warning(self,'공유본 만들기',str(exc))
     def open_room(self):

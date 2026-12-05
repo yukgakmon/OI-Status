@@ -38,6 +38,23 @@ class ContinuationTests(unittest.TestCase):
         self.assertEqual('새 제목',store.room(sid)['title']);self.assertEqual(2,len(store.revisions(sid)));self.assertEqual(state,json.loads(store.room(sid)['payload']))
         panel=SharePanel(self.lib);panel.set_project(self.pid);self.assertEqual(1,panel.rooms.count());self.assertEqual(1,panel.selected.count());panel.deleteLater()
         dialog=WorkProductDialog(self.lib,self.pid);self.assertGreater(dialog.groups.count(),0);dialog.deleteLater()
+    def test_chat_composes_and_revises_single_share_list(self):
+        store=ShareRooms(self.lib);sid=store.create(self.pid,'발표 제출');old=self.work/'발표_v1.txt';latest=self.work/'발표_v2.txt';feedback=self.work/'피드백.txt'
+        old.write_text('old');latest.write_text('latest');feedback.write_text('feedback')
+        secret=self.work/'credentials.json';secret.write_text('secret')
+        previous=[store.local_candidate(self.pid,old),store.local_candidate(self.pid,feedback)]
+        state={'turns':[],'selected':previous,'auto_title':True};store.update(sid,state)
+        context=store.draft_context(self.pid,previous)
+        self.assertNotIn('credentials.json',[r['name'] for r in context['local']]);latest_id=next(r['id'] for r in context['local'] if r['name']==latest.name)
+        self.assertTrue(next(r for r in context['local'] if r['id']==latest_id)['is_latest'])
+        panel=SharePanel(self.lib);panel.set_project(self.pid);self.assertFalse(hasattr(panel,'candidates'));self.assertEqual('공유용 폴더 만들기',panel.create_button.text())
+        panel.pending_sid=sid;panel.pending_previous=previous;panel.pending_context=context
+        panel.done({'answer':'최신 발표자료로 교체하고 피드백은 제외했어요.','title':'최신 발표 자료','selection':[latest_id],'results':[]},'')
+        state=json.loads(store.room(sid)['payload']);self.assertEqual([latest.name],[r['name'] for r in state['selected']]);self.assertEqual(1,panel.selected.count());self.assertTrue(panel.create_button.isEnabled());self.assertEqual('최신 발표 자료',store.room(sid)['title'])
+        panel.pending_sid=sid;panel.pending_previous=state['selected'];panel.pending_context=store.draft_context(self.pid,state['selected'])
+        panel.done({'answer':'bad','title':'bad','selection':['local:9999'],'results':[]},'')
+        self.assertEqual(state['selected'],json.loads(store.room(sid)['payload'])['selected']);self.assertEqual([],store.revisions(sid))
+        panel.deleteLater()
     def test_share_existing_folder_and_captured_exact_version(self):
         store=ShareRooms(self.lib);folder=self.pm.project_folder(self.pid)/'공유·제출'/'기존';folder.mkdir();(folder/'manual.txt').write_text('manual')
         sid=store.create(self.pid,'기존 공유',folder);self.assertEqual(folder,store.folder(sid))
