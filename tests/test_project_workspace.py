@@ -34,7 +34,7 @@ class ProjectWorkspaceTest(unittest.TestCase):
         self.assertEqual([resource],[r['id'] for r in plan['resources']])
         pid=self.ws.create('SQLite development','Learn SQLite','development',['notes'],[resource])
         folder=self.ws.pm.project_folder(pid)
-        self.assertTrue((folder/'notes').is_dir())
+        self.assertTrue((folder/'작업'/'notes').is_dir())
         self.assertEqual('Learn SQLite',self.ws.profile(pid)['intent'])
         self.assertEqual([resource],[r['id'] for r in self.ws.related(pid)])
         childplan=self.ws.proposal('Second feature','Improve the product',pid)
@@ -47,7 +47,7 @@ class ProjectWorkspaceTest(unittest.TestCase):
         self.assertEqual(1,len(self.ws.work.list_units(pid)))
         self.ws.confirm(pid,'Learn SQLite','development',['notes','examples'],[resource])
         self.assertEqual(2,len(self.ws.work.list_units(pid)))
-        self.assertTrue((folder/'notes').is_dir())
+        self.assertTrue((folder/'작업'/'notes').is_dir())
 
     def test_existing_project_confirm_preserves_files_and_updates_goal(self):
         pid=self.ws.pm.create_project('Imported','Unknown grouping')
@@ -196,6 +196,31 @@ class ProjectWorkspaceTest(unittest.TestCase):
             self.assertEqual('NULL은 AVG 집계에서 제외된다',entry['body'])
             self.assertEqual('user',entry['author'])
         finally:dlg.close();dlg.deleteLater();self.app.processEvents()
+
+    def test_hierarchy_floating_manual_actions(self):
+        from unittest.mock import patch
+        parent=self.ws.create('상위 활동','꾸준히 진행','free')
+        child=self.ws.create('하위 활동','작업을 진행','free',parent=parent)
+        inactive=self.ws.create('종료 활동','끝난 일','free')
+        self.ws.finish(inactive,'completed')
+        w=Window(self.root/'library',idle=True);w.show();self.app.processEvents()
+        try:
+            ids=[w.project_dialog.projects.item(i).data(Qt.ItemDataRole.UserRole) for i in range(w.project_dialog.projects.count())]
+            self.assertLess(ids.index(parent),ids.index(child));self.assertNotIn(inactive,ids)
+            child_item=w.project_dialog.projects.item(ids.index(child));self.assertIn('상위 활동',child_item.toolTip())
+            w.project_dialog.archive_toggle.setChecked(True)
+            ids=[w.project_dialog.projects.item(i).data(Qt.ItemDataRole.UserRole) for i in range(w.project_dialog.projects.count())]
+            self.assertIn(inactive,ids)
+            w.project_dialog.reload_projects(child)
+            w.showMinimized();self.app.processEvents();w._update_floating_actions();self.app.processEvents()
+            self.assertTrue(w.floating.isVisible())
+            with self.lib.db:self.lib.db.execute("INSERT OR REPLACE INTO pc_setting VALUES ('codex_auto_consent','yes')")
+            with patch.object(w,'capture') as captured:w.checkpoint();captured.assert_called_once_with('manual',force_ai=False)
+            w.finish_scrap_page(('https://example.com','페이지'))
+            path=self.ws.pm.project_folder(child)/'참고자료'/'웹 스크랩'/'페이지.md'
+            self.assertTrue(path.exists())
+            w.showNormal();self.app.processEvents();w._update_floating_actions();self.assertFalse(w.floating.isVisible())
+        finally:w.close();w.deleteLater();self.app.processEvents()
 
     def test_main_first_screen_and_navigation(self):
         project=self.ws.create('Archive example','Retain the work','free')

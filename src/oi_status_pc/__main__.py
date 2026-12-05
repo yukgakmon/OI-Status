@@ -14,7 +14,7 @@ from base64 import b64encode
 from PySide6.QtWidgets import QDialog, QTreeWidget, QTreeWidgetItem, QSplitter
 from .project_suggestions import suggest, candidates, accept, suggest_links, accept_links
 from pathlib import Path
-from PySide6.QtCore import QThread, Signal, QUrl, QTimer, Qt, QStandardPaths
+from PySide6.QtCore import QThread, Signal, QUrl, QTimer, Qt, QStandardPaths, QEvent
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QPushButton,QLineEdit,QListWidget,QListWidgetItem,QTextEdit,QFileDialog,QMessageBox,QInputDialog,QComboBox,QAbstractItemView)
 from .codex_drafts import process_pending
@@ -46,6 +46,13 @@ class Task(QThread):
             if lib:
                 lib.db.close()
 
+class BrowserPageTask(QThread):
+    result=Signal(object)
+    def __init__(self,hwnd,parent=None):super().__init__(parent);self.hwnd=hwnd
+    def run(self):
+        from .manual_work import read_browser_page
+        self.result.emit(read_browser_page(self.hwnd))
+
 class Window(QMainWindow):
     def __init__(self,home,login_capture=False,capture_only=False,idle=False):
         super().__init__()
@@ -68,7 +75,7 @@ class Window(QMainWindow):
         layout.addWidget(self.first_use_resume)
         self.buttons=[]
         row=QHBoxLayout(); layout.addLayout(row)
-        for title,action in [('수집 폴더 동의',self.add_source),('지금 기록',lambda:self.capture('manual')),('시작 시 정리',self.startup),('대기 기록 재처리',self.draft),('자동 처리 설정',self.toggle_auto),('PARA 공간 만들기',self.project)]:
+        for title,action in [('수집 폴더 동의',self.add_source),('지금 기록하고 정리',self.checkpoint),('시작 시 정리',self.startup),('대기 기록 재처리',self.draft),('자동 처리 설정',self.toggle_auto),('PARA 공간 만들기',self.project)]:
             button=QPushButton(title);button.clicked.connect(action);row.addWidget(button);self.buttons.append(button)
         login=QPushButton('Windows 로그인 수집 설정')
         login.clicked.connect(self.toggle_login)
@@ -256,6 +263,7 @@ class Window(QMainWindow):
         self.project_dialog=ProjectManagementDialog(self.lib,self,open_record=self.open_journal_records,embedded=True,open_recent=self.show_all_recent)
         layout.addWidget(self.project_dialog,1)
         self.project_dialog.projects.currentItemChanged.connect(self.project_workspace_selected)
+        self._make_floating_actions(settings)
         self.navigation.currentChanged.connect(self.navigation_changed)
         self.navigation.tabBarClicked.connect(lambda i:self.navigation_changed() if i==0 and self._legacy_recent else None)
         settings.addAction('전체 변화 기록 보기',self.show_all_recent)
@@ -281,7 +289,7 @@ class Window(QMainWindow):
         if sys.platform=='win32':
             self.hotkey=bool(ctypes.windll.user32.RegisterHotKey(wintypes.HWND(int(self.winId())), 1734, 0x4000|2|4, ord('R')))
             self.project_hotkey=bool(ctypes.windll.user32.RegisterHotKey(wintypes.HWND(int(self.winId())), 1735, 0x4000|2|4, ord('P')))
-            self.statusBar().showMessage('지금 기록 단축키: Ctrl+Shift+R' if self.hotkey else '단축키 사용 중 · 지금 기록 버튼을 이용하세요')
+            self.statusBar().showMessage('기록하고 정리 단축키: Ctrl+Shift+R' if self.hotkey else '단축키 사용 중 · 기록하고 정리 버튼을 이용하세요')
         first=bool(self.lib.db.execute("SELECT 1 FROM pc_setting WHERE key='first_capture'").fetchone())
         review=self.lib.db.execute("SELECT value FROM pc_setting WHERE key='first_use_stage'").fetchone()
         unfinished=bool(self.lib.db.execute("SELECT 1 FROM pc_initial_collection WHERE state='planned' LIMIT 1").fetchone())
@@ -429,6 +437,8 @@ class Window(QMainWindow):
 
     def project_workspace_selected(self,*args):
         from .first_sort_hierarchy import current
+        if self.project_dialog.project_id and not self.project_dialog.archived:
+            self._last_project=self.project_dialog.project_id
         if self.project_dialog.project_id and not current(self.lib.db) and self.lib.db.execute("SELECT 1 FROM pc_setting WHERE key='first_use_stage' AND value='review'").fetchone():
             with self.lib.db:self.lib.db.execute("UPDATE pc_setting SET value='complete' WHERE key='first_use_stage'")
             self.first_use_resume.hide()
@@ -606,12 +616,105 @@ class Window(QMainWindow):
             msg=wintypes.MSG.from_address(int(message))
             if msg.message==0x0312 and msg.wParam==1734:
                 if not (self.worker and self.worker.isRunning()):
-                    self.run_task(lambda lib: self.snapshot_only(lib))
+                    QTimer.singleShot(0,self.checkpoint)
                 return True,0
             if msg.message==0x0312 and msg.wParam==1735:
                 QTimer.singleShot(0, self.show_quick_start)
                 return True,0
         return super().nativeEvent(event_type,message)
+
+    def _make_floating_actions(self,settings):
+        self._last_project=None;self._last_browser=None;self._scrap_project=None
+        self.floating=QWidget(None,Qt.WindowType.Tool|Qt.WindowType.WindowStaysOnTopHint|Qt.WindowType.WindowDoesNotAcceptFocus)
+        self.floating.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.floating.setWindowTitle('OI Status')
+        layout=QHBoxLayout(self.floating); layout.setContentsMargins(6,6,6,6)
+        self.float_record=QPushButton('기록하고 정리');self.float_record.clicked.connect(self.checkpoint); layout.addWidget(self.float_record)
+        self.float_scrap=QPushButton('현재 페이지 스크랩');self.float_scrap.clicked.connect(self.scrap_current_page); layout.addWidget(self.float_scrap)
+        self.float_toggle=settings.addAction('최소화 중 기록 버튼 표시');self.float_toggle.setCheckable(True)
+        saved=self.lib.db.execute("SELECT value FROM pc_setting WHERE key='floating_actions'").fetchone()
+        self.float_toggle.setChecked(not saved or saved[0]=='yes')
+        def toggle(enabled):
+            with self.lib.db:self.lib.db.execute("INSERT OR REPLACE INTO pc_setting VALUES ('floating_actions',?)",('yes' if enabled else 'no',))
+            self._update_floating_actions()
+        self.float_toggle.toggled.connect(toggle)
+        settings.addAction('현재 페이지 스크랩',self.scrap_current_page)
+        self.foreground_timer=QTimer(self);self.foreground_timer.setInterval(200);self.foreground_timer.timeout.connect(self._track_browser_focus)
+        self._update_floating_actions()
+
+    def changeEvent(self,event):
+        super().changeEvent(event)
+        if event.type()==QEvent.Type.WindowStateChange and hasattr(self,'floating'):
+            QTimer.singleShot(0,self._update_floating_actions)
+
+    def _update_floating_actions(self):
+        if self._closed or not self.isMinimized() or not self.float_toggle.isChecked() or self.capture_only:
+            self.floating.hide(); self.foreground_timer.stop();self._last_browser=None;return
+        self.floating.adjustSize()
+        screen=QApplication.primaryScreen()
+        if screen:
+            area=screen.availableGeometry();self.floating.move(area.right()-self.floating.width()-16,area.bottom()-self.floating.height()-16)
+        self.floating.show();self.foreground_timer.start();self._track_browser_focus()
+
+    def _track_browser_focus(self):
+        from .manual_work import foreground_window, foreground_handle
+        browser=foreground_window()
+        if browser:self._last_browser=browser
+        elif foreground_handle()!=int(self.floating.winId()):self._last_browser=None
+
+    def checkpoint(self):
+        if self.worker and self.worker.isRunning():
+            self.statusBar().showMessage('이미 기록을 처리하고 있습니다. 완료 뒤 다시 시도하세요.')
+            return
+        if getattr(self.project_dialog,'reference_worker',None) and self.project_dialog.reference_worker.isRunning():
+            self.statusBar().showMessage('참고 파일 분류가 끝난 뒤 기록하세요.')
+            return
+        explicit=False
+        if not self.auto_consent() and not self.capture_only:
+            explicit=QMessageBox.question(self.floating if self.isMinimized() else self,'기록하고 정리','이번에만 대기 중인 작업 기록의 파일 내용과 이미지를 Codex에서 정리할까요? 아니요를 선택해도 로컬 기록은 남습니다.')==QMessageBox.StandardButton.Yes
+        self.capture('manual',force_ai=explicit)
+        if self.isMinimized():self.float_record.setText('정리 중…'); self.float_record.setEnabled(False)
+
+    def scrap_current_page(self):
+        from .manual_work import foreground_window, foreground_handle
+        if self.capture_only:return
+        if getattr(self,'browser_page_task',None) and self.browser_page_task.isRunning():return
+        # Read the current foreground browser before opening any chooser.
+        self._scrap_project=self.project_dialog.project_id
+        hwnd=foreground_window()
+        if not hwnd and foreground_handle()==int(self.floating.winId()):hwnd=self._last_browser
+        if not hwnd:self.finish_scrap_page(None);return
+        self.float_scrap.setText('페이지 확인 중…');self.float_scrap.setEnabled(False)
+        self.browser_page_task=BrowserPageTask(hwnd,self);self.browser_page_task.result.connect(self.finish_scrap_page);self.browser_page_task.start()
+
+    def finish_scrap_page(self,page):
+        from .manual_work import save_scrap
+        from .project_management import ProjectManagement
+        self.float_scrap.setText('현재 페이지 스크랩');self.float_scrap.setEnabled(True)
+        if self._closed:return
+        if page is None:
+            url,ok=QInputDialog.getText(self.floating if self.isMinimized() else self,'현재 페이지 스크랩','브라우저 주소를 가져오지 못했습니다. URL을 붙여넣으세요.')
+            if not ok:return
+            page=(url,'')
+        pm=ProjectManagement(self.lib)
+        projects=[r for r in pm.projects() if pm.structure.lifecycle(r['id'])['status']=='active']
+        ids={r['id'] for r in projects}
+        selected=self._scrap_project or self.project_dialog.project_id
+        pid=selected if selected in ids else None
+        self._scrap_project=None
+        if not pid:
+            if not projects:
+                QMessageBox.information(self,'스크랩','먼저 프로젝트를 만들어 주세요.');return
+            labels=[f"{r['name']} · {r['id'][:8]}" for r in projects]
+            suggested=next((i for i,r in enumerate(projects) if r['id']==self._last_project),0)
+            label,ok=QInputDialog.getItem(self.floating if self.isMinimized() else self,'스크랩','어떤 프로젝트에 저장할까요?',labels,suggested,False)
+            if not ok:return
+            pid=projects[labels.index(label)]['id']
+        try:
+            path=save_scrap(pm,pid,*page)
+            self.statusBar().showMessage('스크랩 저장: '+path.name,5000)
+            self.float_scrap.setText('저장 완료'); QTimer.singleShot(1600,lambda:self.float_scrap.setText('현재 페이지 스크랩'))
+        except (OSError,ValueError) as exc:QMessageBox.warning(self,'스크랩',str(exc))
 
     @staticmethod
     def snapshot_only(lib):
@@ -816,6 +919,8 @@ class Window(QMainWindow):
         for b in self.buttons:b.setEnabled(True)
         self.answer_row.setEnabled(True)
         self.statusBar().showMessage(message)
+        if hasattr(self,'float_record'):
+            self.float_record.setText('기록하고 정리');self.float_record.setEnabled(True)
         self.refresh_spaces()
         if self.project_dialog.project_id:
             self.project_dialog.reload_progress(); self.project_dialog.reload_units()
@@ -883,8 +988,8 @@ class Window(QMainWindow):
         if (self.lib.db.execute("SELECT 1 FROM pc_pending WHERE state='pending' LIMIT 1").fetchone()
                 or waiting(self.lib.db).fetchone() or candidates(self.lib)):
             self.run_task(process_pending)
-    def capture(self,trigger):
-        auto=self.auto_consent() and not self.capture_only
+    def capture(self,trigger,force_ai=False):
+        auto=(force_ai or self.auto_consent()) and not self.capture_only
         def task(lib):
             result,errors=lib.capture(trigger,progress=self.worker.progress.emit)
             if errors:
@@ -900,6 +1005,7 @@ class Window(QMainWindow):
         self.run_task(task,self.show_collection_progress,task_tag='capture')
 
     def show_collection_progress(self,state):
+        if self.isMinimized():return
         phase=state['phase']
         if phase=='analyzing':
             total=state.get('total',0)
@@ -1750,7 +1856,12 @@ class Window(QMainWindow):
             QMessageBox.information(self,'자료찾기 진행 중','검색이 끝난 뒤 닫아주세요.');event.ignore();return
         if self.worker and self.worker.isRunning():
             QMessageBox.information(self,'처리 중','현재 작업이 끝난 뒤 닫아주세요.');event.ignore();return
+        if getattr(self,'browser_page_task',None) and self.browser_page_task.isRunning():
+            QMessageBox.information(self,'페이지 확인 중','완료 뒤 닫아주세요.');event.ignore();return
+        if getattr(self.project_dialog,'reference_worker',None) and self.project_dialog.reference_worker.isRunning():
+            QMessageBox.information(self,'참고 파일 분류 중','완료 뒤 닫아주세요.');event.ignore();return
         self._closed=True
+        if hasattr(self,'floating'):self.foreground_timer.stop();self.floating.close()
         if sys.platform=='win32':
             if self.hotkey:
                 ctypes.windll.user32.UnregisterHotKey(wintypes.HWND(int(self.winId())), 1734)

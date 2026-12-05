@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
 
 from .project_management import ProjectManagement, work_day
 from .project_workspace import ProjectWorkspace, TEMPLATES
+from .manual_work import create_requested, import_reference, ai_reference_categories, role_folder
 
 
 ROW_SUBTITLE = int(Qt.ItemDataRole.UserRole) + 1
@@ -121,6 +122,28 @@ class ProjectPlanWorker(QThread):
         except Exception as e:self.result.emit(e)
 
 
+class ReferenceImportWorker(QThread):
+    result=Signal(str)
+    def __init__(self,home,pid,project,template,names,use_ai,parent=None):
+        super().__init__(parent); self.home,self.pid,self.project,self.template,self.names,self.use_ai=home,pid,project,template,names,use_ai
+    def run(self):
+        from .core import Library
+        lib=None
+        try:
+            lib=Library(self.home); pm=ProjectManagement(lib)
+            categories=ai_reference_categories(self.project,[Path(n).name for n in self.names],self.template) if self.use_ai else None
+            done=[]; errors=[]
+            for i,name in enumerate(self.names):
+                try:done.append(import_reference(pm,self.pid,name,categories[i] if categories else None))
+                except (OSError,ValueError) as exc:errors.append(Path(name).name+': '+str(exc))
+            text=f'{len(done)}개 참고 파일 추가 완료 · '+('AI 분류' if categories else '기본 분류')+' · 원본 유지'
+            if errors:text+='\n'+'\n'.join(errors[:5])
+            self.result.emit(text)
+        except Exception as exc:self.result.emit('참고 파일 추가 실패: '+str(exc))
+        finally:
+            if lib:lib.db.close()
+
+
 class ProjectManagementDialog(QDialog):
     def __init__(self, library, parent=None, selected_project=None, open_record=None, embedded=False, open_recent=None):
         super().__init__(parent)
@@ -182,7 +205,7 @@ class ProjectManagementDialog(QDialog):
         new_project.clicked.connect(self.create_project)
         left.addWidget(new_project)
         left.addWidget(self.projects, 1)
-        self.archive_toggle=QCheckBox('보류·종료한 프로젝트 포함')
+        self.archive_toggle=QPushButton('▸ 보류·종료한 프로젝트');self.archive_toggle.setCheckable(True);self.archive_toggle.setObjectName('quiet')
         self.archive_toggle.toggled.connect(lambda:self.reload_projects(self.project_id))
         left.addWidget(self.archive_toggle)
         journal_link=QPushButton('전체 일지 보기'); journal_link.setObjectName('quiet')
@@ -224,6 +247,11 @@ class ProjectManagementDialog(QDialog):
         self._make_changes()
         self._make_supporter()
         self.reload_projects(selected_project)
+
+    def closeEvent(self,event):
+        if getattr(self,'reference_worker',None) and self.reference_worker.isRunning():
+            QMessageBox.information(self,'참고 파일 분류 중','완료 뒤 닫아주세요.');event.ignore();return
+        super().closeEvent(event)
 
     def _make_home(self):
         home = QWidget()
@@ -344,6 +372,13 @@ class ProjectManagementDialog(QDialog):
         self.progress_hint=QLabel(); self.progress_hint.setWordWrap(True); prompt.addWidget(self.progress_hint,1)
         confirm=QPushButton('목표 확인'); confirm.clicked.connect(self.confirm_existing); prompt.addWidget(confirm)
         layout.addWidget(self.progress_prompt)
+        actions=QHBoxLayout()
+        work=QPushButton('작업 이어가기'); work.clicked.connect(self.open_work_folder); actions.addWidget(work)
+        codex=QPushButton('Codex 바로가기');codex.clicked.connect(self.open_codex);actions.addWidget(codex)
+        create=QPushButton('파일 생성'); create.clicked.connect(self.new_file); actions.addWidget(create)
+        ref=QPushButton('참고 파일 추가하기'); ref.clicked.connect(self.add_reference_files); actions.addWidget(ref)
+        actions.addStretch(1); layout.addLayout(actions)
+        self.reference_status=QLabel();self.reference_status.setWordWrap(True);self.reference_status.setObjectName('muted');self.reference_status.hide();layout.addWidget(self.reference_status)
         self.child_list=QListWidget(); self.child_list.setMaximumHeight(100)
         self.child_list.itemDoubleClicked.connect(lambda i:self._go_to_space(i.data(Qt.ItemDataRole.UserRole),journal=False))
         layout.addWidget(self.child_list)
@@ -438,10 +473,11 @@ class ProjectManagementDialog(QDialog):
         explorer=QPushButton('탐색기에서 열기'); explorer.setObjectName('quiet'); explorer.clicked.connect(self.open_folder); path.addWidget(explorer)
         layout.addLayout(path)
         toolbar=QHBoxLayout()
-        create=QPushButton('+ 새로 만들기'); menu=QMenu(create)
-        menu.addAction('새 폴더',self.new_folder); menu.addAction('새 파일',self.new_file); create.setMenu(menu); toolbar.addWidget(create)
+        create=QPushButton('파일 생성'); create.clicked.connect(self.new_file); toolbar.addWidget(create)
+        folder=QPushButton('새 폴더'); folder.clicked.connect(self.new_folder); toolbar.addWidget(folder)
         bring=QPushButton('파일 가져오기'); bring.setObjectName('primary'); menu=QMenu(bring)
         menu.addAction('파일 선택',lambda:self.import_files(False)); menu.addAction('다운로드 폴더에서',lambda:self.import_files(True)); bring.setMenu(menu); toolbar.addWidget(bring)
+        ref=QPushButton('참고 파일 추가하기'); ref.clicked.connect(self.add_reference_files); toolbar.addWidget(ref)
         toolbar.addStretch(1)
         self.resource_button=QPushButton('참고 자료 · Resource'); self.resource_button.clicked.connect(self.open_resources); toolbar.addWidget(self.resource_button)
         layout.addLayout(toolbar)
@@ -520,19 +556,34 @@ class ProjectManagementDialog(QDialog):
         self.projects.addItem(overall)
         overall.setHidden(True)
         spaces=list(self.service.spaces())
-        if self.archive_toggle.isChecked():
-            spaces += self.service.db.execute("SELECT id,name,kind,grouping_criterion FROM para_space WHERE kind='Project' AND state='closed' ORDER BY name").fetchall()
-        for row in spaces:
-            if row['kind']=='Project':
-                status=self.workspace.structure.lifecycle(row['id'])['status']
-                if status=='paused' and not self.archive_toggle.isChecked(): continue
-                parent=self.workspace.structure.parents(row['id'])
-                prefix='  ↳ ' if parent else ''
-                label=prefix+row['name']+{'paused':' · 보류','completed':' · 완료','abandoned':' · 중단'}.get(status,'')
-            else: label=row['name']+' · Area'
-            item=QListWidgetItem(label)
-            item.setData(Qt.ItemDataRole.UserRole, row['id'])
+        closed=self.service.db.execute("SELECT id,name,kind,grouping_criterion FROM para_space WHERE kind='Project' AND state='closed' ORDER BY name").fetchall()
+        areas=[r for r in spaces if r['kind']=='Area']
+        rows={r['id']:r for r in [*spaces,*closed] if r['kind']=='Project'}
+        status={pid:self.workspace.structure.lifecycle(pid)['status'] for pid in rows}
+        parents={pid:next((r['id'] for r in self.workspace.structure.parents(pid) if r['id'] in rows),None) for pid in rows}
+        inactive={pid for pid,state in status.items() if state in ('paused','completed','abandoned')}
+        self.archive_toggle.setText(('▾' if self.archive_toggle.isChecked() else '▸')+f' 보류·종료한 프로젝트 ({len(inactive)})')
+        def breadcrumb(pid):
+            chain=[]; seen={pid}; parent=parents.get(pid)
+            while parent and parent not in seen:
+                seen.add(parent); chain.append(rows[parent]['name']);parent=parents.get(parent)
+            return list(reversed(chain))
+        def add_project(pid):
+            row=rows[pid];chain=breadcrumb(pid)
+            label=('  ↳ '*min(len(chain),3) if chain else '')+row['name']+{'paused':' · 보류','completed':' · 완료','abandoned':' · 중단'}.get(status[pid],'')
+            if parents[pid] in inactive and pid not in inactive:label=' / '.join([*chain,row['name']])
+            item=QListWidgetItem(label);item.setData(Qt.ItemDataRole.UserRole,pid)
+            item.setToolTip(' / '.join([*chain,row['name']]))
             self.projects.addItem(item)
+        for row in areas:
+            item=QListWidgetItem(row['name']+' · Area');item.setData(Qt.ItemDataRole.UserRole,row['id']);self.projects.addItem(item)
+        # Sort parent before descendants and keep inactive projects in the visibly collapsible region.
+        order=sorted(rows,key=lambda pid:tuple(x.casefold() for x in [*breadcrumb(pid),rows[pid]['name']]))
+        for pid in order:
+            if pid not in inactive:add_project(pid)
+        if self.archive_toggle.isChecked():
+            for pid in order:
+                if pid in inactive:add_project(pid)
         self.projects.blockSignals(False)
         choice = 0
         if selected:
@@ -720,6 +771,26 @@ class ProjectManagementDialog(QDialog):
         except (OSError, ValueError, PermissionError) as exc:
             QMessageBox.warning(self, '파일 열기', str(exc))
 
+    def open_codex(self):
+        if not self.project_id or getattr(self,'archived',False):return
+        import subprocess
+        from .codex_cli import resolve_codex
+        try:
+            cli=resolve_codex()
+            if not cli:raise ValueError('설정에서 Codex CLI를 설치·로그인한 뒤 이용하세요.')
+            root=self.service.project_folder(self.project_id)
+            subprocess.Popen([cli.executable,'-C',str(root)],cwd=str(root),env=cli.env,creationflags=getattr(subprocess,'CREATE_NEW_CONSOLE',0))
+        except (OSError,ValueError) as exc:QMessageBox.warning(self,'Codex 바로가기',str(exc))
+
+    def open_work_folder(self):
+        if not self.project_id or getattr(self,'archived',False):return
+        try:
+            root=self.service.project_folder(self.project_id)
+            legacy=any(x.name not in ('작업','참고자료','공유·제출','AGENTS.md') and not x.name.startswith('.') for x in root.iterdir())
+            target=role_folder(self.service,self.project_id,'작업') if (root/'작업').exists() and not legacy else root
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+        except (OSError,ValueError) as exc:QMessageBox.warning(self,'작업 이어가기',str(exc))
+
     def open_folder(self):
         if not self.project_id:
             return
@@ -738,23 +809,32 @@ class ProjectManagementDialog(QDialog):
             QMessageBox.warning(self, '새 폴더', str(exc))
 
     def new_file(self):
-        if not self.project_id:
-            return
-        choices = {'메모 · Markdown': '.md', '텍스트': '.txt',
-                   '발표 · PowerPoint': '.pptx', '문서 · Word': '.docx',
-                   '표 · Excel': '.xlsx'}
-        choice, ok = QInputDialog.getItem(self, '새 파일', '만들 파일 형식', list(choices), 0, False)
-        if not ok:
-            return
-        name, ok = QInputDialog.getText(self, '새 파일', '파일 이름')
-        if not ok or not name.strip():
-            return
+        if not self.project_id or getattr(self,'archived',False):return
+        request,ok=QInputDialog.getText(self,'파일 생성','어떤 파일을 만들까요? 예: 시장조사 엑셀 파일 생성해줘')
+        if not ok or not request.strip():return
         try:
-            target = self.service.create_document(self.project_id, self._selected_directory(),
-                                                  name, choices[choice])
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
-        except (OSError, ValueError, ImportError) as exc:
-            QMessageBox.warning(self, '새 파일', str(exc))
+            target=create_requested(self.service,self.project_id,request)
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(target))):
+                QMessageBox.information(self,'파일 생성',str(target))
+        except (OSError,ValueError,ImportError) as exc:QMessageBox.warning(self,'파일 생성',str(exc))
+
+    def add_reference_files(self):
+        if not self.project_id or getattr(self,'archived',False):return
+        if getattr(self,'reference_worker',None) and self.reference_worker.isRunning():return
+        initial=QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
+        names,_=QFileDialog.getOpenFileNames(self,'참고 파일 추가하기 · 원본 유지',initial)
+        if not names:return
+        row=self.service.db.execute("SELECT value FROM pc_setting WHERE key='codex_auto_consent'").fetchone()
+        use_ai=bool(row and row[0]=='yes')
+        profile=self.workspace.profile(self.project_id)
+        self.reference_worker=ReferenceImportWorker(self.service.lib.home,self.project_id,self.project_name.text(),profile['template'] if profile else 'free',names,use_ai,self)
+        self.reference_status.setText('참고 자료 분류 중…');self.reference_status.show()
+        self.reference_worker.result.connect(self.reference_import_finished)
+        self.reference_worker.start()
+
+    def reference_import_finished(self,message):
+        self.reference_status.setText(message); self.reference_status.show()
+        if '실패' in message or '\n' in message:QMessageBox.warning(self,'참고 파일 추가하기',message)
 
     def rename_selected(self):
         path = self._selected_path()

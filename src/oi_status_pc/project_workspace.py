@@ -9,6 +9,7 @@ from .project_management import ProjectManagement, work_day
 from .resource_wiki import ResourceWiki, normalized
 from .managed_workspace import safe_part, digest
 from .work_records import WorkRecords, CONTEXT_KINDS
+from .manual_work import ROLES, role_folder, template_role, initial_document
 
 TEMPLATES = {
     'study': ('학습·시험', ('강의자료','학습자료','문제풀이'), ('시험','토익','자격증','공부','학습','toeic','exam')),
@@ -99,10 +100,13 @@ class ProjectWorkspace:
         valid=[r[0] for r in self.db.execute("SELECT id FROM para_space WHERE kind='Recource'")]
         if any(r not in valid for r in resources): raise ValueError('Resource를 확인하세요.')
         folder=self.pm.project_folder(pid)
+        for role in ROLES: role_folder(self.pm,pid,role)
         for name in folders:
             # No migration or modification to existing user files.
-            child=folder/name
-            if not child.exists(): self.pm.create_folder(pid,folder,name)
+            if name in ROLES: continue
+            parent=role_folder(self.pm,pid,template_role(name))
+            child=folder/name if (folder/name).exists() else parent/name
+            if not child.exists(): self.pm.create_folder(pid,parent,name)
             elif not child.is_dir() or child.is_symlink(): raise ValueError('폴더 이름이 기존 파일과 충돌합니다: '+name)
         old=self.profile(pid)
         with self.db:
@@ -129,6 +133,7 @@ class ProjectWorkspace:
         for folder in folders: safe_part(folder)
         pid=self.pm.create_project(name,intent,parent_id=parent)
         self.confirm(pid,intent,template,folders,resources)
+        initial_document(self.pm,pid,template,name,intent)
         return pid
 
     def record_context(self,pid,kind,body,unit=None,task=None,evidence=None):
