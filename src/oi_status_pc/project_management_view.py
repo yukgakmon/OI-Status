@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
 from .project_management import ProjectManagement, work_day
 from .project_workspace import ProjectWorkspace, TEMPLATES
 from .manual_work import create_requested, import_reference, ai_reference_categories, role_folder
-from .continuation_view import WorkProductDialog, SharePanel
+from .continuation_view import WorkProductDialog, SharePanel, FileHistoryDialog
 
 
 ROW_SUBTITLE = int(Qt.ItemDataRole.UserRole) + 1
@@ -502,6 +502,7 @@ class ProjectManagementDialog(QDialog):
         self.file_tree.setCurrentIndex(index.siblingAtColumn(0))
         menu=QMenu(self.file_tree)
         menu.addAction('파일·폴더 열기',lambda:self.open_selected())
+        if self._selected_path() and self._selected_path().is_file():menu.addAction('파일 변화 이력 보기',self.open_file_history)
         menu.addSeparator()
         menu.addAction('이름 변경',self.rename_selected)
         menu.addAction('폴더로 이동',self.move_selected)
@@ -766,6 +767,13 @@ class ProjectManagementDialog(QDialog):
     def _selected_directory(self):
         path = self._selected_path()
         return path if path and path.is_dir() else path.parent if path else None
+
+    def open_file_history(self):
+        if not self.project_id or getattr(self,'archived',False):return
+        try:
+            path=self.service._inside(self.project_id,self._selected_path())
+            FileHistoryDialog(self.service.lib,path,self).exec()
+        except (OSError,ValueError) as exc:QMessageBox.warning(self,'파일 변화 이력',str(exc))
 
     def open_selected(self, index=None):
         path = self._selected_path()

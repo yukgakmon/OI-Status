@@ -19,6 +19,9 @@ description: Work in an OI Status project, inspect project progress and linked r
 Use the project's OI Status MCP tools when available. Start by reading project_status; examine only the current project and linked Resource entries. Do not treat suggestions as user decisions. When meaningful work is complete, queue one record with the concrete observation, decision, reason, result, or next action actually known. Add or complete TODOs and answer Supporter questions only on the user's explicit instruction, preserving their words. Ask before choosing a different current work product. Request a checkpoint at meaningful user-requested moments, not every file edit. A queued action is not complete until its result is applied by the app. Never rewrite old records, expose secrets, or invent reasons or outcomes. If MCP is unavailable write one unique UTF-8 JSON file in `.oi-worklog/` using the existing AGENTS.md worklog contract. Do not generate the same record through both routes.
 '''
 
+BASE_SKILL=SKILL
+SKILL += "\nKeep the primary working filename unchanged for the same deliverable. Edit the same file rather than creating _v2/_v3 copies unless the user explicitly requests a separate artifact. Request meaningful checkpoints before and after consequential changes; OI Status preserves the file history. A different deliverable may have a new file. Never switch or overwrite an older version without explicit user authorization.\n"
+
 
 def consent(db):
     row=db.execute("SELECT value FROM pc_setting WHERE key='codex_project_consent'").fetchone()
@@ -50,7 +53,10 @@ def install_project_agent(lib,pid):
     old=path.read_text(encoding='utf-8') if path.exists() else ''
     parsed=tomllib.loads(old) if old else {};existing=parsed.get('mcp_servers',{}).get(SERVER)
     if existing is not None and any(existing.get(k)!=v for k,v in config.items()):raise ValueError('기존 OI Codex 설정과 충돌합니다. 기존 설정은 변경하지 않았습니다.')
-    if skill.exists() and skill.read_text(encoding='utf-8')!=SKILL:raise ValueError('기존 프로젝트 스킬은 덮어쓰지 않습니다.')
+    if skill.exists():
+        previous_skill=skill.read_text(encoding='utf-8')
+        if previous_skill not in (BASE_SKILL,SKILL):raise ValueError('기존 프로젝트 스킬은 덮어쓰지 않습니다.')
+        if previous_skill==BASE_SKILL:skill.write_text(SKILL,encoding='utf-8')
     if not skill.exists():
         skill.parent.mkdir(parents=True,exist_ok=True);skill.write_text(SKILL,encoding='utf-8')
     if existing is None:

@@ -211,6 +211,8 @@ class CaptureRecovery:
                             "VALUES (?,?,?,?,?,'confirmed')",
                             (uid(), rid, payload['origin_id'], 'derived_from',
                              '이 버전에서 복사해 작업을 시작함'))
+                from .file_history import add_capture_node
+                add_capture_node(self.db,fid,rid)
                 self.db.execute(
                     "INSERT INTO pc_snapshot VALUES (?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET "
                     "sha=excluded.sha,record_id=excluded.record_id",

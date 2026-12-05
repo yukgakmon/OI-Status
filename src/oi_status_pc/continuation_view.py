@@ -4,8 +4,9 @@ from pathlib import Path
 from html import escape
 from PySide6.QtCore import Qt,QUrl
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import (QWidget,QDialog,QVBoxLayout,QHBoxLayout,QSplitter,QLabel,QPushButton,QListWidget,QListWidgetItem,QTextBrowser,QLineEdit,QInputDialog,QFileDialog,QMessageBox,QMenu)
+from PySide6.QtWidgets import (QWidget,QDialog,QVBoxLayout,QHBoxLayout,QSplitter,QLabel,QPushButton,QListWidget,QListWidgetItem,QTextBrowser,QLineEdit,QInputDialog,QFileDialog,QMessageBox,QMenu,QTreeWidget,QTreeWidgetItem,QAbstractItemView,QPlainTextEdit)
 from .continuation import WorkProducts,ShareRooms,ShareFolderChanged
+from .file_history import FileHistory
 from .manual_work import role_folder
 from .retrieval_view import SearchTask
 
@@ -21,11 +22,12 @@ class WorkProductDialog(QDialog):
         split=QSplitter();layout.addWidget(split,1);self.groups=QListWidget();self.versions=QListWidget();split.addWidget(self.groups);split.addWidget(self.versions)
         self.groups.currentItemChanged.connect(self.show_versions);self.versions.itemDoubleClicked.connect(lambda _:self.open_selected())
         row=QHBoxLayout();layout.addLayout(row)
-        for text,action in [('선택 버전 열기',self.open_selected),('현재 작업물로 지정',self.pin),('자동 최신으로',self.unpin),('작업 폴더 열기',self.open_folder)]:
+        for text,action in [('작업 파일 열기',self.open_selected),('변화 이력 보기',self.open_history),('작업 폴더 열기',self.open_folder)]:
             b=QPushButton(text);b.clicked.connect(action);row.addWidget(b)
-        extra=QHBoxLayout();layout.addLayout(extra)
-        for text,action in [('같은 작업물의 버전 연결',self.merge),('연결한 버전 분리',self.separate)]:
-            b=QPushButton(text);b.clicked.connect(action);extra.addWidget(b)
+            if text=='작업 파일 열기':b.setObjectName('primary')
+        more=QPushButton('···');more.setObjectName('quiet');menu=QMenu(more)
+        for text,action in [('현재 작업물로 지정',self.pin),('자동 최신으로',self.unpin),('기존 버전 파일 연결',self.merge),('연결한 버전 파일 분리',self.separate)]:menu.addAction(text,action)
+        more.setMenu(menu);row.addWidget(more)
         self.reload()
     def reload(self,key=None):
         self._groups=self.products.list(self.pid);self.render_groups(key)
@@ -37,7 +39,7 @@ class WorkProductDialog(QDialog):
         if key and not any(g['key']==key for g in visible):
             visible+= [g for g in matches if g['key']==key]
         for g in visible:
-            i=QListWidgetItem(f"{g['current']['name']} · {len(g['members'])}개 버전");i.setData(ROLE,g);self.groups.addItem(i)
+            i=QListWidgetItem(g['current']['name']+(f" · {len(g['members'])}개 기존 버전 파일" if len(g['members'])>1 else ''));i.setData(ROLE,g);self.groups.addItem(i)
             if g['key']==key:self.groups.setCurrentItem(i)
         if self.groups.currentRow()<0 and self.groups.count():self.groups.setCurrentRow(0)
     def show_versions(self,item,previous=None):
@@ -51,6 +53,12 @@ class WorkProductDialog(QDialog):
         if not self.versions.currentItem():return
         try:QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.products.open_path(self.pid,self.versions.currentItem().data(ROLE)['path']))))
         except (OSError,ValueError) as exc:QMessageBox.warning(self,'작업 이어가기',str(exc))
+    def open_history(self):
+        if not self.versions.currentItem():return
+        try:
+            path=self.products.open_path(self.pid,self.versions.currentItem().data(ROLE)['path'])
+            FileHistoryDialog(self.products.lib,path,self).exec()
+        except (OSError,ValueError) as exc:QMessageBox.warning(self,'파일 변화 이력',str(exc))
     def pin(self):
         if not self.groups.currentItem() or not self.versions.currentItem():return
         key=self.groups.currentItem().data(ROLE)['key']
@@ -75,6 +83,80 @@ class WorkProductDialog(QDialog):
         if not self.groups.currentItem():return
         key=self.groups.currentItem().data(ROLE)['key'];self.products.unpin(self.pid,key);self.reload(key)
     def open_folder(self):QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.products.pm.project_folder(self.pid))))
+
+class FileHistoryDialog(QDialog):
+    def __init__(self,lib,path,parent=None):
+        super().__init__(parent);self.history=FileHistory(lib);self.path=Path(path);self.temporary=[]
+        self.setWindowTitle('파일 변화 이력');self.resize(780,540);layout=QVBoxLayout(self)
+        title=QLabel(self.path.name);title.setObjectName('section');layout.addWidget(title)
+        layout.addWidget(QLabel('원하는 시점을 선택해서 비교하거나 그 시점부터 다시 작업할 수 있어요.'))
+        self.tree=QTreeWidget();self.tree.setHeaderLabels(['버전 · 분기','이전 시점','기록 시간']);self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection);layout.addWidget(self.tree,1)
+        self.status=QLabel();self.status.setWordWrap(True);layout.addWidget(self.status)
+        row=QHBoxLayout();layout.addLayout(row)
+        for label,action in [('버전 비교',self.compare),('이 시점부터 작업하기',self.checkout),('이전 버전 별도 저장',self.export)]:
+            b=QPushButton(label);b.clicked.connect(action);row.addWidget(b)
+            if label=='이 시점부터 작업하기':b.setObjectName('primary')
+        self.refresh()
+    def refresh(self):
+        self.tree.clear();self.nodes=self.history.nodes(self.path);branches={};by_id={n['record_id']:n for n in self.nodes}
+        from datetime import datetime,timezone,timedelta
+        for n in self.nodes:
+            stamp=datetime.fromisoformat(n['created_at']).astimezone(timezone(timedelta(hours=9))).strftime('%m-%d %H:%M')
+            branch=n['label'].partition('-')[2];prior=by_id.get(n['parent_record_id']);prior_label=prior['label'] if prior else ''
+            if branch not in branches:
+                header=QTreeWidgetItem(['기본 흐름' if not branch else f'{prior_label}에서 갈라진 가지 {branch}','',''])
+                header.setFlags(header.flags() & ~Qt.ItemFlag.ItemIsSelectable);self.tree.addTopLevelItem(header);branches[branch]=header
+            item=QTreeWidgetItem([n['label']+(' · 현재 작업' if n['current'] else ''),prior_label,stamp]);item.setData(0,ROLE,n['record_id']);branches[branch].addChild(item)
+            if n['current']:self.tree.setCurrentItem(item)
+        self.tree.expandAll();self.tree.setColumnWidth(0,350);self.tree.setColumnWidth(1,140)
+        current=next(n for n in self.nodes if n['current']);message='현재 위치 '+current['label']+' · 새 수정이 기록되면 이 위치에서 이어집니다.'
+        from .file_history import tracked_cursor
+        from .managed_workspace import digest
+        cursor=tracked_cursor(self.history.db,self.path)
+        if cursor and digest(self.path)!=cursor[2]:message+=' (현재 파일에는 미기록 수정이 있습니다.)'
+        self.status.setText(message)
+    def selected_ids(self):return [item.data(0,ROLE) for item in self.tree.selectedItems() if item.data(0,ROLE)]
+    def compare(self):
+        ids=self.selected_ids();current=next(n['record_id'] for n in self.nodes if n['current'])
+        if len(ids)==1 and ids[0]!=current:ids.insert(0,current)
+        if len(ids)<2 or len(ids)>3:self.status.setText('비교할 버전을 2~3개 선택하세요. 과거 버전 하나를 선택하면 현재 버전과 비교합니다.');return
+        try:
+            folder,files=self.history.copies(self.path,ids);self.temporary.append(folder)
+            if self.path.suffix.casefold() in ('.txt','.md','.py','.js','.ts','.sql','.json','.csv','.html','.css','.yaml','.yml') and all(f.stat().st_size<=1024*1024 for f in files):
+                dialog=QDialog(self);dialog.setWindowTitle('기록된 버전 비교');dialog.resize(1020,620);layout=QVBoxLayout(dialog);split=QSplitter();layout.addWidget(split)
+                for f in files:
+                    page=QWidget();pane=QVBoxLayout(page);pane.addWidget(QLabel(f.name));editor=QPlainTextEdit(f.read_text(encoding='utf-8',errors='replace'));editor.setReadOnly(True);pane.addWidget(editor);split.addWidget(page)
+                dialog.exec()
+            else:
+                for f in files:QDesktopServices.openUrl(QUrl.fromLocalFile(str(f)))
+            self.status.setText('기록된 버전의 읽기 전용 임시 사본으로 비교했습니다. 기존 작업 파일에는 복사본을 만들지 않습니다.')
+        except (OSError,ValueError) as exc:QMessageBox.warning(self,'버전 비교',str(exc))
+    def checkout(self):
+        ids=self.selected_ids()
+        if len(ids)!=1:self.status.setText('작업을 계속할 시점을 하나만 선택하세요.');return
+        nid=ids[0];node=next(n for n in self.nodes if n['record_id']==nid)
+        if node['current']:return
+        if QMessageBox.question(self,'작업 시점 전환',node['label']+'의 내용으로 현재 파일을 전환할까요? 다른 가지의 기록은 보존됩니다. 파일을 사용 중인 프로그램은 닫아주세요.')!=QMessageBox.StandardButton.Yes:return
+        owner=self.parent()
+        while owner is not None:
+            worker=getattr(owner,'worker',None)
+            if worker and worker.isRunning():self.status.setText('기록 처리가 끝나면 시점을 전환할 수 있습니다.');return
+            owner=owner.parent()
+        try:self.history.checkout(self.path,nid);self.refresh()
+        except (OSError,ValueError) as exc:QMessageBox.warning(self,'작업 시점 전환',str(exc))
+    def export(self):
+        ids=self.selected_ids()
+        if len(ids)!=1:self.status.setText('꺼낼 버전을 하나 선택하세요.');return
+        node=next(n for n in self.nodes if n['record_id']==ids[0]);suggested=self.path.with_name(self.path.stem+'_'+node['label']+self.path.suffix)
+        path,_=QFileDialog.getSaveFileName(self,'이전 버전 별도 저장',str(suggested))
+        if path:
+            try:self.history.export(self.path,ids[0],path);self.status.setText('선택한 버전을 새 파일로 저장했습니다.')
+            except (OSError,ValueError) as exc:QMessageBox.warning(self,'이전 버전 저장',str(exc))
+    def done(self,result):
+        for folder in self.temporary:
+            try:self.history.cleanup_comparison(folder)
+            except OSError:pass  # External app may still hold a temporary file; never leave it in the project.
+        super().done(result)
 
 class SharePanel(QWidget):
     def __init__(self,lib,parent=None):

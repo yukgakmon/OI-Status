@@ -178,6 +178,7 @@ class Library:
         return folder
 
     def _stage_changed_file(self, root, path, baseline, workspace, recovery, batch_id, trigger):
+        if str(path) in getattr(self,'_checkout_blocked_paths',{}):raise OSError(self._checkout_blocked_paths[str(path)])
         before = path.stat()
         data = path.read_bytes()
         after = path.stat()
@@ -188,7 +189,9 @@ class Library:
         if generated==sha:
             return batch_id, 0
         old = self.db.execute('SELECT * FROM pc_snapshot WHERE path=?', (str(path),)).fetchone()
-        if old and old['sha'] == sha:
+        from .file_history import tracked_cursor
+        cursor=tracked_cursor(self.db,path) if old else None
+        if (cursor and cursor[2]==sha) or (not cursor and old and old['sha']==sha):
             return batch_id, 0
         rel = (Path(root['id']) / path.relative_to(Path(root['location']))).as_posix()
         prior = self.db.execute('SELECT file_item_id FROM file_location WHERE location=? AND active=1',
@@ -221,6 +224,8 @@ class Library:
         from .capture_recovery import CaptureRecovery
         from .initial_collection import collect_root
         from .managed_workspace import ManagedWorkspace
+        from .file_history import recover_checkouts
+        self._checkout_blocked_paths=recover_checkouts(self,strict=False)
 
         _, transfer_errors = ManagedWorkspace(self).recover()
         if transfer_errors:
