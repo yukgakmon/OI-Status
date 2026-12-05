@@ -3,16 +3,113 @@
 import json
 from pathlib import Path
 
-from PySide6.QtCore import QDate, Qt, QUrl, QStandardPaths, QThread, Signal
-from PySide6.QtGui import QDesktopServices, QFont
+from PySide6.QtCore import QDate, Qt, QUrl, QStandardPaths, QThread, Signal, QSize, QRect
+from PySide6.QtGui import QDesktopServices, QFont, QColor, QPen, QBrush
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDateEdit, QDialog, QFileDialog, QFileSystemModel, QHBoxLayout, QInputDialog,
     QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton,
     QSplitter, QStackedWidget, QTabWidget, QTextEdit, QTreeView, QVBoxLayout, QWidget,
+    QStyledItemDelegate, QStyle, QMenu, QScrollArea,
 )
 
 from .project_management import ProjectManagement, work_day
 from .project_workspace import ProjectWorkspace, TEMPLATES
+
+
+ROW_SUBTITLE = int(Qt.ItemDataRole.UserRole) + 1
+
+
+class WorkspaceRowDelegate(QStyledItemDelegate):
+    def __init__(self, parent, kind):
+        super().__init__(parent)
+        self.kind = kind
+
+    def sizeHint(self, option, index):
+        return QSize(option.rect.width(), 68 if index.data(ROW_SUBTITLE) else 44)
+
+    def paint(self, painter, option, index):
+        painter.save()
+        area = option.rect.adjusted(3, 2, -3, -2)
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        hover = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        painter.setRenderHint(painter.RenderHint.Antialiasing)
+        painter.setPen(QPen(QColor('#bccfc8' if selected else '#e6e6df')))
+        painter.setBrush(QBrush(QColor('#e6f0ec' if selected else '#f6f8f5' if hover else '#ffffff')))
+        painter.drawRoundedRect(area, 8, 8)
+        is_entry = index.data(Qt.ItemDataRole.UserRole) is not None
+        x = area.left() + 16
+        if self.kind == 'project' and is_entry:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(QColor('#426c61')))
+            painter.drawRoundedRect(QRect(x, area.center().y()-15, 4, 30), 2, 2)
+            x += 13
+        width=max(1,area.right()-x-33)
+        title=str(index.data(Qt.ItemDataRole.DisplayRole) or '')
+        subtitle=str(index.data(ROW_SUBTITLE) or '')
+        font=QFont(option.font); font.setPointSizeF(11); font.setWeight(QFont.Weight.DemiBold if is_entry else QFont.Weight.Normal)
+        painter.setFont(font); painter.setPen(QColor('#263c35' if is_entry else '#626e67'))
+        align=Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
+        title_rect=QRect(x,area.top()+7,width,27) if subtitle else QRect(x,area.top(),width,area.height())
+        painter.drawText(title_rect,align,painter.fontMetrics().elidedText(title,Qt.TextElideMode.ElideRight,width))
+        if subtitle:
+            font.setPointSizeF(9); font.setWeight(QFont.Weight.Normal); painter.setFont(font); painter.setPen(QColor('#65736c'))
+            painter.drawText(QRect(x,area.top()+34,width,19),align,painter.fontMetrics().elidedText(subtitle,Qt.TextElideMode.ElideRight,width))
+        if is_entry:
+            painter.setPen(QColor('#7d8b84'))
+            painter.drawText(QRect(area.right()-25,area.top(),20,area.height()),Qt.AlignmentFlag.AlignCenter,'›')
+        painter.restore()
+
+
+class WorkspaceFileModel(QFileSystemModel):
+    def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
+        if orientation==Qt.Orientation.Horizontal and role==Qt.ItemDataRole.DisplayRole and 0<=section<4:
+            return ('이름','크기','종류','수정 날짜')[section]
+        return super().headerData(section,orientation,role)
+
+
+class ProjectStartDialog(QDialog):
+    """Two short prompts, with the internal template decided on the next screen."""
+    def __init__(self,parent=None):
+        super().__init__(parent)
+        self.setWindowTitle('새 프로젝트'); self.resize(560,350)
+        layout=QVBoxLayout(self); layout.setContentsMargins(24,22,24,22); layout.setSpacing(14)
+        self.step_label=QLabel(); self.step_label.setObjectName('muted'); layout.addWidget(self.step_label)
+        self.steps=QStackedWidget(); layout.addWidget(self.steps,1)
+        first=QWidget(); page=QVBoxLayout(first); page.setContentsMargins(0,0,0,0)
+        title=QLabel('어떤 일을 시작할까요?'); title.setStyleSheet('font-size:24px;font-weight:600;'); page.addWidget(title)
+        note=QLabel('하고 싶은 일을 편하게 알려주세요.'); note.setObjectName('muted'); page.addWidget(note)
+        self.project_input=QLineEdit(); self.project_input.setMinimumHeight(44); self.project_input.setPlaceholderText('예: 유튜브 영상 제작, 데이터베이스 시험 준비')
+        page.addWidget(self.project_input); page.addStretch(1); self.steps.addWidget(first)
+        second=QWidget(); page=QVBoxLayout(second); page.setContentsMargins(0,0,0,0)
+        title=QLabel('왜 이 일을 하려고 하나요?'); title.setStyleSheet('font-size:24px;font-weight:600;'); page.addWidget(title)
+        note=QLabel('이유를 알면 지금의 목표에 알맞은 작업 환경을 준비할 수 있어요.'); note.setWordWrap(True); note.setObjectName('muted'); page.addWidget(note)
+        self.intent_input=QTextEdit(); self.intent_input.setPlaceholderText('짧게 이야기해도 괜찮아요.'); page.addWidget(self.intent_input,1); self.steps.addWidget(second)
+        actions=QHBoxLayout()
+        self.back_button=QPushButton('이전'); self.back_button.setObjectName('quiet'); self.back_button.clicked.connect(lambda:self.steps.setCurrentIndex(0)); actions.addWidget(self.back_button)
+        actions.addStretch(1)
+        cancel=QPushButton('취소'); cancel.setObjectName('quiet'); cancel.clicked.connect(self.reject); actions.addWidget(cancel)
+        self.next_button=QPushButton('다음'); self.next_button.setObjectName('primary'); self.next_button.clicked.connect(self.advance); actions.addWidget(self.next_button)
+        layout.addLayout(actions)
+        self.project_input.textChanged.connect(self.refresh)
+        self.project_input.returnPressed.connect(self.advance)
+        self.intent_input.textChanged.connect(self.refresh)
+        self.steps.currentChanged.connect(self.refresh)
+        self.refresh(); self.project_input.setFocus()
+
+    def refresh(self):
+        first=self.steps.currentIndex()==0
+        self.step_label.setText('프로젝트 시작  ·  '+('1 / 2' if first else '2 / 2'))
+        self.back_button.setVisible(not first)
+        self.next_button.setText('다음' if first else '작업 환경 준비')
+        text=self.project_input.text() if first else self.intent_input.toPlainText()
+        self.next_button.setEnabled(bool(text.strip()))
+
+    def advance(self):
+        if not self.next_button.isEnabled():return
+        if self.steps.currentIndex()==0:
+            self.steps.setCurrentIndex(1); self.intent_input.setFocus()
+        elif self.project_input.text().strip() and self.intent_input.toPlainText().strip():
+            self.accept()
 
 
 class ProjectPlanWorker(QThread):
@@ -41,62 +138,86 @@ class ProjectManagementDialog(QDialog):
         self.setWindowTitle('작업 공간')
         self.setFont(QFont('Malgun Gothic',10))
         self.setStyleSheet('''
-            QListWidget, QTextEdit, QTreeView, QLineEdit {background:#ffffff;border:1px solid #d6d9dc;border-radius:4px;}
+            QDialog, QWidget#workspaceRoot {background:#f5f6f2;color:#253831;}
+            QLabel {color:#253831;}
+            QListWidget, QTextEdit, QTreeView, QLineEdit {background:#ffffff;border:1px solid #dddeda;border-radius:7px;color:#253831;}
             QListWidget::item {padding:9px 10px;}
-            QListWidget::item:selected {background:#e3ebea;color:#243d3a;}
-            QPushButton {padding:7px 11px;}
-            QPushButton#primary {background:#315b54;color:white;border:1px solid #315b54;border-radius:5px;font-weight:600;}
-            QPushButton#primary:hover {background:#42756c;}
+            QListWidget::item:selected {background:#e3efea;color:#263e36;}
+            QListWidget#homeList {background:transparent;border:none;}
+            QPushButton {padding:8px 12px;background:#fff;color:#30443b;border:1px solid #d8ddd5;border-radius:6px;}
+            QPushButton:hover {background:#edf2ec;border-color:#a0b7ac;}
+            QPushButton:disabled {color:#a0a6a0;background:#e8eae7;}
+            QPushButton#primary {background:#386457;color:white;border:1px solid #386457;font-weight:600;}
+            QPushButton#primary:hover {background:#49796a;}
             QPushButton#primary:disabled {background:#929d99;border-color:#929d99;}
-            QTabBar::tab {padding:10px 18px;}
-            QLabel#section {font-size:15px;font-weight:600;}
-            QWidget#summary {background:#eef3f1;border-radius:6px;}
+            QPushButton#quiet {background:transparent;border:1px solid transparent;color:#53685e;}
+            QPushButton#quiet:hover {background:#e8eee8;}
+            QTabWidget::pane {border:0;background:#f5f6f2;}
+            QTabBar::tab {padding:12px 20px;color:#68786f;background:transparent;border-bottom:2px solid transparent;}
+            QTabBar::tab:selected {color:#2e5948;border-bottom:3px solid #386457;font-weight:600;}
+            QTabBar::tab:disabled {color:#a7afa9;}
+            QLabel#section {font-size:16px;font-weight:600;}
+            QLabel#muted {color:#65736b;}
+            QWidget#summary {background:#e9f0eb;border-radius:9px;}
+            QWidget#paper {background:#ffffff;border:1px solid #e3e7df;border-radius:9px;}
+            QTreeView::item {padding:6px;}
+            QHeaderView::section {background:#f2f4ef;color:#59695f;padding:7px;border:0;border-bottom:1px solid #dce2da;}
+            QScrollArea {border:none;background:transparent;}
         ''')
         self.resize(1130, 760)
         self.setWindowModality(Qt.WindowModality.NonModal if embedded else Qt.WindowModality.WindowModal)
-        outer = QVBoxLayout(self)
+        outer = QVBoxLayout(self); outer.setContentsMargins(20,16,20,16)
         split = QSplitter(Qt.Orientation.Horizontal)
         outer.addWidget(split, 1)
         self.sidebar = QWidget()
-        left = QVBoxLayout(self.sidebar)
+        left = QVBoxLayout(self.sidebar); left.setSpacing(12)
         title = QLabel('진행 중인 프로젝트')
         title.setStyleSheet('font-size:21px;font-weight:600;')
         left.addWidget(title)
         self.projects = QListWidget()
+        self.projects.setObjectName('homeList'); self.projects.setMouseTracking(True); self.projects.setSpacing(4)
+        self.projects.setItemDelegate(WorkspaceRowDelegate(self.projects,'project'))
         self.projects.currentItemChanged.connect(self.select_project)
-        left.addWidget(self.projects, 1)
         new_project = QPushButton('+ 새 프로젝트'); new_project.setObjectName('primary')
         new_project.clicked.connect(self.create_project)
         left.addWidget(new_project)
+        left.addWidget(self.projects, 1)
         self.archive_toggle=QCheckBox('보류·종료한 프로젝트 포함')
         self.archive_toggle.toggled.connect(lambda:self.reload_projects(self.project_id))
         left.addWidget(self.archive_toggle)
-        journal_link=QPushButton('전체 일지 보기')
+        journal_link=QPushButton('전체 일지 보기'); journal_link.setObjectName('quiet')
         journal_link.clicked.connect(self.show_all_journals)
         left.addWidget(journal_link)
         split.addWidget(self.sidebar)
-        right_side = QWidget()
+        right_side = QWidget(); right_side.setObjectName('workspaceRoot')
         right = QVBoxLayout(right_side)
         self.pages = QStackedWidget()
         right.addWidget(self.pages, 1)
         self._make_home()
-        detail = QWidget()
+        detail = QWidget(); detail.setObjectName('workspaceRoot')
         detail_layout = QVBoxLayout(detail)
         self.project_name = QLabel('Project를 선택하세요')
         self.project_name.setStyleSheet('font-size:22px;font-weight:600;')
         top = QHBoxLayout()
-        back = QPushButton('‹ 작업 공간'); back.clicked.connect(lambda:self.projects.setCurrentRow(0))
+        back = QPushButton('‹ 작업 공간'); back.setObjectName('quiet'); back.clicked.connect(lambda:self.projects.setCurrentRow(0))
         top.addWidget(back)
         top.addWidget(self.project_name,1)
+        self.project_menu=QPushButton('프로젝트 관리'); self.project_menu.setObjectName('quiet')
+        menu=QMenu(self.project_menu)
+        self.confirm_start=menu.addAction('목표 수정',self.confirm_existing)
+        self.new_child=menu.addAction('소프로젝트 시작',lambda:self.create_project(parent_id=self.project_id))
+        menu.addSeparator()
+        self.finish_button=menu.addAction('종료·보류',self.finish_project)
+        self.project_menu.setMenu(menu); top.addWidget(self.project_menu)
         detail_layout.addLayout(top)
         self.project_goal = QLabel()
-        self.project_goal.setWordWrap(True)
+        self.project_goal.setWordWrap(True); self.project_goal.setObjectName('muted')
         detail_layout.addWidget(self.project_goal)
         self.tabs = QTabWidget()
         detail_layout.addWidget(self.tabs, 1)
         self.pages.addWidget(detail)
         split.addWidget(right_side)
-        split.setSizes([380, 710])
+        split.setSizes([410, 680])
         self._make_overview()
         self._make_files()
         self._make_tasks_and_journal()
@@ -113,9 +234,11 @@ class ProjectManagementDialog(QDialog):
         note = QLabel('할 일을 선택하면 해당 작업 공간으로 이동합니다.')
         layout.addWidget(note)
         self.all_task_list = QListWidget()
+        self.all_task_list.setObjectName('homeList'); self.all_task_list.setMouseTracking(True); self.all_task_list.setSpacing(4)
+        self.all_task_list.setItemDelegate(WorkspaceRowDelegate(self.all_task_list,'task'))
         self.all_task_list.itemClicked.connect(self.open_aggregate_task)
         layout.addWidget(self.all_task_list, 1)
-        quick = QPushButton('+ 일상 할 일 추가')
+        quick = QPushButton('+ 일상 할 일 추가'); quick.setObjectName('quiet')
         quick.clicked.connect(self.add_daily_task)
         layout.addWidget(quick)
         # Aggregate journals are available on request, not competing with today's work.
@@ -147,12 +270,20 @@ class ProjectManagementDialog(QDialog):
         for row in self.service.all_tasks():
             if row['state']!='open': continue
             if row['space_kind']=='Project' and self.workspace.structure.lifecycle(row['project_id'])['status'] in ('completed','abandoned','paused'):continue
-            state = '✓ ' if row['state'] == 'done' else '○ '
-            item = QListWidgetItem(f"{state}{row['space_name']} · {row['title']}")
+            item = QListWidgetItem(row['title'])
+            item.setData(ROW_SUBTITLE,row['space_name'])
+            item.setToolTip(row['space_name']+' · '+row['title'])
             item.setData(Qt.ItemDataRole.UserRole, (row['project_id'], row['id']))
             self.all_task_list.addItem(item)
         if not self.all_task_list.count():
             self.all_task_list.addItem('아직 할 일이 없어요. 필요한 때만 추가하세요.')
+        # The card counts update when returning from a completed task.
+        counts={}
+        for row in self.service.all_tasks():
+            if row['state']=='open': counts[row['project_id']]=counts.get(row['project_id'],0)+1
+        for i in range(1,self.projects.count()):
+            item=self.projects.item(i); pid=item.data(Qt.ItemDataRole.UserRole)
+            item.setData(ROW_SUBTITLE, f"남은 할 일 {counts.get(pid,0)}개")
         self.all_journal_list.clear()
         for row in self.service.all_journals()[:100]:
             item = QListWidgetItem(f"{row['day']} · {row['space_name']} · {row['title']}")
@@ -208,18 +339,16 @@ class ProjectManagementDialog(QDialog):
 
     def _make_overview(self):
         page=QWidget(); layout=QVBoxLayout(page)
-        actions=QHBoxLayout()
-        self.confirm_start=QPushButton('목표 확인·수정'); self.confirm_start.clicked.connect(self.confirm_existing); actions.addWidget(self.confirm_start)
-        self.new_child=QPushButton('소프로젝트 시작'); self.new_child.clicked.connect(lambda:self.create_project(parent_id=self.project_id)); actions.addWidget(self.new_child)
-        actions.addStretch(1)
-        self.finish_button=QPushButton('종료·보류'); self.finish_button.clicked.connect(self.finish_project); actions.addWidget(self.finish_button)
-        layout.addLayout(actions)
-        self.progress_hint=QLabel(); self.progress_hint.setWordWrap(True); layout.addWidget(self.progress_hint)
+        layout.setContentsMargins(4,14,4,4); layout.setSpacing(12)
+        self.progress_prompt=QWidget(); prompt=QHBoxLayout(self.progress_prompt); prompt.setContentsMargins(0,0,0,0)
+        self.progress_hint=QLabel(); self.progress_hint.setWordWrap(True); prompt.addWidget(self.progress_hint,1)
+        confirm=QPushButton('목표 확인'); confirm.clicked.connect(self.confirm_existing); prompt.addWidget(confirm)
+        layout.addWidget(self.progress_prompt)
         self.child_list=QListWidget(); self.child_list.setMaximumHeight(100)
         self.child_list.itemDoubleClicked.connect(lambda i:self._go_to_space(i.data(Qt.ItemDataRole.UserRole),journal=False))
         layout.addWidget(self.child_list)
         title=QLabel('다음에 할 일'); title.setObjectName('section'); layout.addWidget(title)
-        self.progress_tasks=QListWidget(); self.progress_tasks.itemChanged.connect(self.progress_task_changed); layout.addWidget(self.progress_tasks,2)
+        self.progress_tasks=QListWidget(); self.progress_tasks.setMaximumHeight(260); self.progress_tasks.itemChanged.connect(self.progress_task_changed); layout.addWidget(self.progress_tasks,1)
         task_row=QHBoxLayout(); self.quick_task=QLineEdit(); self.quick_task.setPlaceholderText('해야 할 일 추가'); self.quick_task.returnPressed.connect(self.add_progress_task); task_row.addWidget(self.quick_task)
         button=QPushButton('추가'); button.clicked.connect(self.add_progress_task); task_row.addWidget(button); layout.addLayout(task_row)
         self.progress_summary=QWidget(); self.progress_summary.setObjectName('summary')
@@ -230,26 +359,37 @@ class ProjectManagementDialog(QDialog):
         self.metrics=QListWidget(); self.metrics.setMaximumHeight(120); self.metrics.itemDoubleClicked.connect(self.open_metric_evidence); summary.addWidget(self.metrics)
         self.measure_button=QPushButton('결과 추가'); self.measure_button.clicked.connect(self.add_measurement)
         self.measure_button.setToolTip('실제 시험 점수, 성과 등 확인된 결과만 추가합니다.')
-        summary.addWidget(self.measure_button,0)
-        layout.addWidget(self.progress_summary,1)
+        summary.addWidget(self.measure_button,0,Qt.AlignmentFlag.AlignLeft)
+        layout.addWidget(self.progress_summary,0); layout.addStretch(1)
         self.tabs.addTab(page,'진행 상황')
 
     def _make_supporter(self):
-        page=QWidget(); layout=QVBoxLayout(page)
-        title=QLabel('다음 작업을 더 잘 진행하기'); title.setStyleSheet('font-size:21px;font-weight:600;'); layout.addWidget(title)
-        note=QLabel('최근 작업과 피드백을 살펴보고, 다음에 무엇을 할지 결정해 보세요.'); note.setWordWrap(True); layout.addWidget(note)
-        self.support_overview=QLabel(); self.support_overview.setWordWrap(True)
-        self.support_overview.setStyleSheet('background:#eef3f1;padding:14px;border-radius:6px;')
-        layout.addWidget(self.support_overview)
-        self.supporter=QWidget(); support=QVBoxLayout(self.supporter); support.setContentsMargins(0,12,0,12)
+        page=QWidget(); outer=QVBoxLayout(page); outer.setContentsMargins(0,8,0,0)
+        scroll=QScrollArea(); scroll.setWidgetResizable(True); outer.addWidget(scroll)
+        surface=QWidget(); surface.setObjectName('workspaceRoot'); scroll.setWidget(surface)
+        center=QHBoxLayout(surface); center.setContentsMargins(16,14,16,16)
+        content=QWidget(); content.setMaximumWidth(780); center.addStretch(1); center.addWidget(content,4); center.addStretch(1)
+        layout=QVBoxLayout(content); layout.setSpacing(14)
+        title=QLabel('다음 작업을 더 잘 진행하기'); title.setStyleSheet('font-size:24px;font-weight:600;'); layout.addWidget(title)
+        note=QLabel('지금까지의 작업과 피드백을 살펴보고 다음 행동을 정리해 보세요.'); note.setWordWrap(True); note.setObjectName('muted'); layout.addWidget(note)
+        overview_card=QWidget(); overview_card.setObjectName('summary')
+        overview=QVBoxLayout(overview_card); overview.setContentsMargins(18,15,18,15)
+        label=QLabel('지금까지 확인한 내용'); label.setObjectName('section'); overview.addWidget(label)
+        self.support_overview=QLabel(); self.support_overview.setWordWrap(True); overview.addWidget(self.support_overview)
+        layout.addWidget(overview_card)
+        self.supporter=QWidget(); self.supporter.setObjectName('paper')
+        support=QVBoxLayout(self.supporter); support.setContentsMargins(20,18,20,18); support.setSpacing(12)
         label=QLabel('지금 확인할 한 가지'); label.setObjectName('section'); support.addWidget(label)
-        self.question_context=QLabel(); self.question_context.setWordWrap(True); support.addWidget(self.question_context)
-        self.question=QLabel(); self.question.setWordWrap(True); self.question.setStyleSheet('font-size:17px;font-weight:600;'); support.addWidget(self.question)
-        self.response=QLineEdit(); self.response.setPlaceholderText('생각이나 결정이 있다면 짧게 답해주세요'); self.response.returnPressed.connect(self.answer_supporter); support.addWidget(self.response)
+        evidence=QHBoxLayout()
+        self.question_context=QLabel(); self.question_context.setWordWrap(True); self.question_context.setObjectName('muted'); evidence.addWidget(self.question_context,1)
+        self.support_evidence=QPushButton('관련 작업 보기 ›'); self.support_evidence.setObjectName('quiet'); self.support_evidence.clicked.connect(self.open_support_evidence); evidence.addWidget(self.support_evidence)
+        support.addLayout(evidence)
+        self.question=QLabel(); self.question.setWordWrap(True); self.question.setStyleSheet('font-size:18px;font-weight:600;'); support.addWidget(self.question)
+        self.response=QLineEdit(); self.response.setMinimumHeight(42); self.response.setPlaceholderText('이번 작업에서 생각한 점이나 결정이 있다면'); self.response.returnPressed.connect(self.answer_supporter); support.addWidget(self.response)
         row=QHBoxLayout()
-        button=QPushButton('건너뛰기'); button.clicked.connect(self.skip_supporter); row.addWidget(button)
+        button=QPushButton('건너뛰기'); button.setObjectName('quiet'); button.clicked.connect(self.skip_supporter); row.addWidget(button)
         row.addStretch(1)
-        button=QPushButton('답변 남기기'); button.setObjectName('primary'); button.clicked.connect(self.answer_supporter); row.addWidget(button)
+        button=QPushButton('답변하고 계속'); button.setObjectName('primary'); button.clicked.connect(self.answer_supporter); row.addWidget(button)
         support.addLayout(row)
         layout.addWidget(self.supporter); self.supporter.hide()
         self.support_empty=QLabel('지금 추가로 확인할 질문은 없어요. 필요할 때 작업을 돌아보거나 다음 행동을 정리할 수 있습니다.')
@@ -262,53 +402,68 @@ class ProjectManagementDialog(QDialog):
 
     def _make_changes(self):
         self.change_tabs=QTabWidget()
-        page=QWidget(); layout=QVBoxLayout(page)
-        self.units=QListWidget(); self.units.currentItemChanged.connect(self.show_unit); layout.addWidget(self.units,1)
-        self.unit_detail=QTextEdit(); self.unit_detail.setReadOnly(True); layout.addWidget(self.unit_detail,1)
+        page=QWidget(); layout=QVBoxLayout(page); layout.setContentsMargins(4,12,4,4)
+        split=QSplitter(Qt.Orientation.Horizontal)
+        left=QWidget(); column=QVBoxLayout(left); column.setContentsMargins(0,0,8,0)
+        title=QLabel('작업 타임라인'); title.setObjectName('section'); column.addWidget(title)
+        note=QLabel('작업을 선택해 당시 변화와 맥락을 살펴보세요.'); note.setWordWrap(True); note.setObjectName('muted'); column.addWidget(note)
+        self.units=QListWidget(); self.units.setObjectName('homeList'); self.units.setSpacing(3)
+        self.units.setMouseTracking(True); self.units.setItemDelegate(WorkspaceRowDelegate(self.units,'timeline'))
+        self.units.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.units.currentItemChanged.connect(self.show_unit); column.addWidget(self.units,1)
+        split.addWidget(left)
+        right=QWidget(); column=QVBoxLayout(right); column.setContentsMargins(8,0,0,0)
+        title=QLabel('선택한 작업'); title.setObjectName('section'); column.addWidget(title)
+        self.unit_detail=QTextEdit(); self.unit_detail.setReadOnly(True); column.addWidget(self.unit_detail,1)
         row=QHBoxLayout()
-        open_button=QPushButton('원본·버전 비교'); open_button.clicked.connect(self.open_unit_records); row.addWidget(open_button)
-        self.context_button=QPushButton('선택 작업에 맥락 보완'); self.context_button.clicked.connect(lambda:self.add_context(self.selected_unit())); row.addWidget(self.context_button)
-        resource=QPushButton('배운 점을 Resource에 남기기'); resource.clicked.connect(self.save_unit_learning); row.addWidget(resource)
-        layout.addLayout(row)
-        self.records=QListWidget(); self.records.setMaximumHeight(100); self.records.itemDoubleClicked.connect(self.show_record)
-        layout.addWidget(QLabel('연결된 자료 · 최초 수집 포함')); layout.addWidget(self.records)
+        self.unit_open_button=QPushButton('원본·버전 비교'); self.unit_open_button.setObjectName('primary'); self.unit_open_button.clicked.connect(self.open_unit_records); row.addWidget(self.unit_open_button)
+        self.context_button=QPushButton('맥락 보완'); self.context_button.clicked.connect(lambda:self.add_context(self.selected_unit())); row.addWidget(self.context_button)
+        resource=QPushButton('배운 점을 Resource로'); resource.clicked.connect(self.save_unit_learning); row.addWidget(resource)
+        column.addLayout(row); split.addWidget(right); split.setSizes([330,650])
+        layout.addWidget(split,1)
         self.change_tabs.addTab(page,'작업 타임라인')
         self.change_tabs.addTab(self.journal_page,'일지 · 할 일')
+        source_page=QWidget(); source_layout=QVBoxLayout(source_page)
+        note=QLabel('프로젝트와 연결된 원본 자료입니다. 최초 수집 시점의 자료도 포함됩니다.'); note.setWordWrap(True); source_layout.addWidget(note)
+        self.records=QListWidget(); self.records.itemDoubleClicked.connect(self.show_record); source_layout.addWidget(self.records,1)
+        button=QPushButton('선택한 원본 열기'); button.clicked.connect(self.show_record); source_layout.addWidget(button,0,Qt.AlignmentFlag.AlignLeft)
+        self.change_tabs.addTab(source_page,'연결 자료')
         self.tabs.addTab(self.change_tabs,'변화 기록')
 
     def _make_files(self):
-
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        self.path_label = QLabel()
-        self.path_label.setWordWrap(True)
-        layout.addWidget(self.path_label)
-        self.file_model = QFileSystemModel(self)
-        self.file_model.setReadOnly(True)
-        self.file_tree = QTreeView()
-        self.file_tree.setModel(self.file_model)
+        page=QWidget(); layout=QVBoxLayout(page); layout.setContentsMargins(4,12,4,4)
+        path=QHBoxLayout(); self.path_label=QLabel(); self.path_label.setWordWrap(True); self.path_label.setObjectName('section'); path.addWidget(self.path_label,1)
+        explorer=QPushButton('탐색기에서 열기'); explorer.setObjectName('quiet'); explorer.clicked.connect(self.open_folder); path.addWidget(explorer)
+        layout.addLayout(path)
+        toolbar=QHBoxLayout()
+        create=QPushButton('+ 새로 만들기'); menu=QMenu(create)
+        menu.addAction('새 폴더',self.new_folder); menu.addAction('새 파일',self.new_file); create.setMenu(menu); toolbar.addWidget(create)
+        bring=QPushButton('파일 가져오기'); bring.setObjectName('primary'); menu=QMenu(bring)
+        menu.addAction('파일 선택',lambda:self.import_files(False)); menu.addAction('다운로드 폴더에서',lambda:self.import_files(True)); bring.setMenu(menu); toolbar.addWidget(bring)
+        toolbar.addStretch(1)
+        self.resource_button=QPushButton('참고 자료 · Resource'); self.resource_button.clicked.connect(self.open_resources); toolbar.addWidget(self.resource_button)
+        layout.addLayout(toolbar)
+        self.file_model=WorkspaceFileModel(self); self.file_model.setReadOnly(True)
+        self.file_tree=QTreeView(); self.file_tree.setModel(self.file_model)
         self.file_tree.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.file_tree.doubleClicked.connect(self.open_selected)
-        layout.addWidget(self.file_tree, 1)
-        row = QHBoxLayout()
-        for title, action in (
-            ('파일 열기', self.open_selected), ('새 폴더', self.new_folder),
-            ('새 파일', self.new_file), ('이름 바꾸기', self.rename_selected),
-            ('폴더로 이동', self.move_selected),
-            ('파일 가져오기', self.import_files),
-            ('탐색기에서 열기', self.open_folder),
-        ):
-            button = QPushButton(title)
-            button.clicked.connect(action)
-            row.addWidget(button)
-        layout.addLayout(row)
-        resource_row=QHBoxLayout()
-        resource_row.addWidget(QLabel('관련 Resource'))
-        self.resource_button=QPushButton('개인 위키·참고 자료'); self.resource_button.clicked.connect(self.open_resources); resource_row.addWidget(self.resource_button)
-        download=QPushButton('다운로드에서 가져오기'); download.clicked.connect(lambda:self.import_files(True)); resource_row.addWidget(download)
-        ai=QPushButton('AI 작업 폴더 열기'); ai.clicked.connect(self.open_folder); resource_row.addWidget(ai)
-        layout.addLayout(resource_row)
-        self.tabs.addTab(page, '작업 자료')
+        self.file_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.file_tree.customContextMenuRequested.connect(self.file_context_menu)
+        layout.addWidget(self.file_tree,1)
+        note=QLabel('파일을 두 번 누르면 열립니다. 이름 변경·이동은 파일의 오른쪽 클릭 메뉴에서 할 수 있습니다.')
+        note.setObjectName('muted'); note.setWordWrap(True); layout.addWidget(note)
+        self.tabs.addTab(page,'작업 자료')
+
+    def file_context_menu(self,pos):
+        index=self.file_tree.indexAt(pos)
+        if not index.isValid():return
+        self.file_tree.setCurrentIndex(index.siblingAtColumn(0))
+        menu=QMenu(self.file_tree)
+        menu.addAction('파일·폴더 열기',lambda:self.open_selected())
+        menu.addSeparator()
+        menu.addAction('이름 변경',self.rename_selected)
+        menu.addAction('폴더로 이동',self.move_selected)
+        menu.exec(self.file_tree.viewport().mapToGlobal(pos))
 
     def _make_tasks_and_journal(self):
         page = QWidget()
@@ -385,6 +540,7 @@ class ProjectManagementDialog(QDialog):
                     break
         self.projects.setCurrentRow(choice)
         if self.project_id != (self.projects.currentItem().data(Qt.ItemDataRole.UserRole) if self.projects.currentItem() else None): self.select_project(self.projects.currentItem())
+        self.reload_aggregate()
 
     def select_project(self, item, previous=None):
         self.project_id = item.data(Qt.ItemDataRole.UserRole) if item else None
@@ -419,6 +575,7 @@ class ProjectManagementDialog(QDialog):
         self.is_project=kind['kind']=='Project'
         self.tabs.setTabEnabled(1,not self.archived)
         self.tabs.setTabEnabled(3,not self.archived)
+        self.project_menu.setVisible(self.is_project)
         self.confirm_start.setVisible(self.is_project and not self.archived)
         self.confirm_start.setText('목표 수정' if profile else '기존 목표 확인')
         self.new_child.setVisible(self.is_project and not self.archived)
@@ -432,12 +589,12 @@ class ProjectManagementDialog(QDialog):
         try:
             folder = self.service.project_folder(self.project_id) if not self.archived else None
             if folder is None: raise ValueError('종료된 프로젝트는 다시 시작한 뒤 작업하세요.')
-            self.path_label.setText(str(folder))
+            self.path_label.setText('작업 폴더 · '+folder.name); self.path_label.setToolTip(str(folder))
             self.file_model.setRootPath(str(folder))
             self.file_tree.setRootIndex(self.file_model.index(str(folder)))
             self.file_tree.setColumnWidth(0, 350)
         except (OSError, ValueError) as exc:
-            self.path_label.setText('작업 폴더 확인 필요: ' + str(exc))
+            self.path_label.setText('작업 폴더 확인 필요: ' + str(exc)); self.path_label.setToolTip('')
         for record in self.service.linked_records(self.project_id, 50):
             label = record['title'] or '제목 없는 기록'
             item = QListWidgetItem(label)
@@ -450,16 +607,15 @@ class ProjectManagementDialog(QDialog):
         self.reload_units()
 
     def create_project(self, checked=False, parent_id=None):
-        name,ok=QInputDialog.getText(self,'새 Project 시작','어떤 일을 시작할까요?')
-        if not ok or not name.strip(): return
-        intent,ok=QInputDialog.getMultiLineText(self,'새 Project 시작','왜 이 일을 하고 싶나요?')
-        if not ok or not intent.strip(): return
-        self.prepare_start(name,intent,parent_id=parent_id)
+        dialog=ProjectStartDialog(self)
+        if dialog.exec()!=QDialog.DialogCode.Accepted:return
+        self.prepare_start(dialog.project_input.text().strip(),dialog.intent_input.toPlainText().strip(),parent_id=parent_id)
 
     def prepare_start(self,name,intent,parent_id=None,existing=None):
         proposal=self.workspace.proposal(name,intent,parent_id)
-        dialog=QDialog(self); dialog.setWindowTitle('작업 환경 준비'); form=QVBoxLayout(dialog)
-        form.addWidget(QLabel('목표와 작업 환경을 확인하세요. 필요할 때만 수정하면 됩니다.'))
+        dialog=QDialog(self); dialog.setWindowTitle('작업 환경 준비'); dialog.resize(560,420); form=QVBoxLayout(dialog); form.setContentsMargins(22,20,22,20); form.setSpacing(12)
+        title=QLabel(name); title.setStyleSheet('font-size:23px;font-weight:600;'); title.setWordWrap(True); form.addWidget(title)
+        form.addWidget(QLabel('준비할 작업 환경을 확인해 주세요. 필요한 경우만 수정하면 됩니다.'))
         reason=QLineEdit(intent); form.addWidget(reason)
         template=QComboBox(dialog)
         for key,val in TEMPLATES.items(): template.addItem(val[0],key)
@@ -480,7 +636,8 @@ class ProjectManagementDialog(QDialog):
             for r in rows:
                 check=QCheckBox(r['name']); check.setChecked(True); resource_layout.addWidget(check); resources.append((check,r['id']))
         set_resources(proposal['resources'])
-        form.addWidget(QLabel('관련 Resource는 연결만 합니다. 사본은 필요한 순간에 가져옵니다.'))
+        resource_note=QLabel('이전 활동의 관련 참고 자료를 연결합니다. 실제 파일은 필요한 순간에 가져올 수 있어요.')
+        resource_note.setWordWrap(True); resource_note.setObjectName('muted'); form.addWidget(resource_note)
         ai_button=QPushButton('AI로 작업 환경 제안 받기')
         ai_status=QLabel(); ai_status.setWordWrap(True); form.addWidget(ai_status); form.addWidget(ai_button)
         def request_plan():
@@ -553,6 +710,9 @@ class ProjectManagementDialog(QDialog):
             return
         try:
             path = self.service._inside(self.project_id, path)
+            # Double-clicking a folder is handled by the tree's native expand/collapse.
+            if index is not None and hasattr(index,'isValid') and index.isValid() and path.is_dir():
+                return
             if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
                 raise OSError('이 파일을 열 기본 프로그램을 찾지 못했습니다.')
         except (OSError, ValueError, PermissionError) as exc:
@@ -768,7 +928,7 @@ class ProjectManagementDialog(QDialog):
         self.recent_feedback.setText(f"{context_label[c['kind']]} · {author[c['author']]} · {c['body'][:260]}" if c else '')
         self.recent_feedback.setVisible(bool(c))
         self.progress_hint.setText('기존 프로젝트의 목표를 한 번 확인하면 이후 반복해서 묻지 않습니다.' if self.is_project and not profile and not self.archived else '')
-        self.progress_hint.setVisible(bool(self.progress_hint.text()))
+        self.progress_prompt.setVisible(bool(self.progress_hint.text()))
         self.metrics.clear()
         for m in self.workspace.measurements(self.project_id)[:8]:
             i=QListWidgetItem(f"{m['measured_on']} · {m['label']}: {m['value']} {m['unit']}")
@@ -802,8 +962,17 @@ class ProjectManagementDialog(QDialog):
             origin=self.service.db.execute('SELECT title FROM pc_work_unit WHERE id=?',(question['unit_id'],)).fetchone()
         self.question_context.setText('관련 작업 · '+origin['title'] if origin else '')
         self.question_context.setVisible(bool(origin))
+        self.support_unit=question['unit_id'] if question and origin else None
+        self.support_evidence.setVisible(bool(self.support_unit))
         self.supporter.setVisible(bool(question))
         self.support_empty.setVisible(not question)
+
+    def open_support_evidence(self):
+        if not getattr(self,'support_unit',None):return
+        self.tabs.setCurrentIndex(2); self.change_tabs.setCurrentIndex(0)
+        for row in range(self.units.count()):
+            if self.units.item(row).data(Qt.ItemDataRole.UserRole)==self.support_unit:
+                self.units.setCurrentRow(row); break
 
     def open_metric_evidence(self,item):
         rid,path,expected=item.data(Qt.ItemDataRole.UserRole)
@@ -829,12 +998,16 @@ class ProjectManagementDialog(QDialog):
             self.reload_progress(); self.reload_tasks(); self.reload_units()
 
     def reload_units(self):
-        self.units.clear(); self.unit_detail.clear()
+        previous=self.selected_unit()
+        self.units.clear(); self.unit_detail.clear(); self.unit_open_button.setEnabled(False)
         labels={'capture':'파일 변화','agent':'AI 작업','manual':'사용자 기록','planning':'계획'}
+        selected=0
         for u in self.workspace.work.list_units(self.project_id):
-            item=QListWidgetItem(u['observed_at'][:16].replace('T',' ')+' · '+labels.get(u['kind'],u['kind'])+' · '+u['title'])
-            item.setData(Qt.ItemDataRole.UserRole,u['id']); self.units.addItem(item)
-        if self.units.count(): self.units.setCurrentRow(0)
+            item=QListWidgetItem(u['title'])
+            item.setData(ROW_SUBTITLE,u['observed_at'][:16].replace('T',' ')+'  ·  '+labels.get(u['kind'],u['kind']))
+            item.setToolTip(u['title']); item.setData(Qt.ItemDataRole.UserRole,u['id']); self.units.addItem(item)
+            if u['id']==previous:selected=self.units.count()-1
+        if self.units.count(): self.units.setCurrentRow(selected)
 
     def selected_unit(self):
         item=self.units.currentItem()
@@ -842,17 +1015,28 @@ class ProjectManagementDialog(QDialog):
 
     def show_unit(self,item,previous=None):
         unit=self.selected_unit()
-        if not unit: self.unit_detail.clear(); return
-        lines=[]
+        if not unit:
+            self.unit_detail.clear()
+            if hasattr(self,'unit_open_button'):self.unit_open_button.setEnabled(False)
+            return
+        current=self.units.currentItem()
+        lines=[current.text(),current.data(ROW_SUBTITLE),'']
         evidence=self.workspace.work.evidence(unit)
-        if evidence: lines.append('실제 파일 변화'); lines.extend('- '+r['title'] for r in evidence)
+        if evidence:
+            lines.append('실제 파일 변화'); lines.extend('  • '+r['title'] for r in evidence); lines.append('')
         labels={'user':'나','ai_agent':'AI 작성','ai_suggestion':'AI 제안'}
-        for context in self.workspace.work.contexts(unit):
-            lines.append(f"[{labels.get(context['author'],context['author'])} · {context['kind']}] {context['body']}")
+        context_labels={'feedback':'피드백','result':'결과','decision':'결정','reason':'이유','next_action':'다음 행동','learning':'배운 점','observation':'관찰·메모'}
+        contexts=self.workspace.work.contexts(unit)
+        if contexts:lines.append('당시의 맥락')
+        for context in contexts:
+            lines.append(f"[{labels.get(context['author'],context['author'])} · {context_labels.get(context['kind'],context['kind'])}] {context['body']}")
         for task in self.workspace.work.tasks_for_unit(unit): lines.append('연결된 할 일: '+task['title'])
-        for artifact in self.workspace.context_artifacts(unit):
+        artifacts=self.workspace.context_artifacts(unit)
+        for artifact in artifacts:
             lines.append('첨부 근거: '+Path(artifact['path']).name+(' · 원본 버전 확보됨' if artifact['record_id'] else ' · 다음 수집에서 버전 확인'))
-        self.unit_detail.setPlainText('\n'.join(lines) or '현재 기록에는 파일 변화만 남아 있습니다.')
+        if len(lines)==3:lines.append('이 작업에 연결된 추가 기록이 아직 없습니다.')
+        self.unit_detail.setPlainText('\n'.join(lines))
+        self.unit_open_button.setEnabled(bool(self.open_record and (evidence or any(a['record_id'] for a in artifacts))))
 
     def save_unit_learning(self):
         unit=self.selected_unit()
@@ -935,11 +1119,18 @@ class ProjectManagementDialog(QDialog):
             except (ValueError,OSError) as e: QMessageBox.warning(self,'실제 결과',str(e))
 
     def open_resources(self,checked=False,initial_query=''):
-        dialog=QDialog(self); dialog.setWindowTitle('개인 위키 · 참고 자료'); dialog.resize(740,520)
-        layout=QVBoxLayout(dialog); search=QLineEdit(); search.setPlaceholderText('Resource 검색 · 비워두면 관련 자료'); layout.addWidget(search)
-        topics=QListWidget(); layout.addWidget(topics,1)
-        entries=QListWidget(); layout.addWidget(entries,1)
-        detail=QTextEdit(); detail.setReadOnly(True); layout.addWidget(detail,2)
+        dialog=QDialog(self); dialog.setWindowTitle('개인 위키 · 참고 자료'); dialog.resize(860,570)
+        layout=QVBoxLayout(dialog); search=QLineEdit(); search.setPlaceholderText('Resource 검색 · 비워두면 프로젝트 관련 자료'); layout.addWidget(search)
+        split=QSplitter(Qt.Orientation.Horizontal)
+        left=QWidget(); column=QVBoxLayout(left); column.setContentsMargins(0,0,8,0)
+        title=QLabel('주제'); title.setObjectName('section'); column.addWidget(title)
+        topics=QListWidget(); column.addWidget(topics,2)
+        title=QLabel('관련 지식과 자료'); title.setObjectName('section'); column.addWidget(title)
+        entries=QListWidget(); column.addWidget(entries,2); split.addWidget(left)
+        right=QWidget(); column=QVBoxLayout(right); column.setContentsMargins(8,0,0,0)
+        title=QLabel('내용과 출처'); title.setObjectName('section'); column.addWidget(title)
+        detail=QTextEdit(); detail.setReadOnly(True); column.addWidget(detail,1); split.addWidget(right); split.setSizes([260,570])
+        layout.addWidget(split,1)
         def load():
             topics.clear()
             rows=self.workspace.wiki.find(search.text()) if search.text().strip() or not self.project_id else self.workspace.related(self.project_id)
@@ -950,6 +1141,7 @@ class ProjectManagementDialog(QDialog):
             if item:
                 for e in self.workspace.wiki.entries(item.data(Qt.ItemDataRole.UserRole)):
                     i=QListWidgetItem(e['entry_key']); i.setData(Qt.ItemDataRole.UserRole,e['id']); entries.addItem(i)
+                if entries.count(): entries.setCurrentRow(0)
         def describe(item,_old=None):
             detail.clear()
             if not item:return

@@ -7,7 +7,7 @@ from PySide6.QtWidgets import QApplication
 from PySide6.QtCore import Qt
 from oi_status_pc.core import Library
 from oi_status_pc.project_workspace import ProjectWorkspace
-from oi_status_pc.project_management_view import ProjectManagementDialog
+from oi_status_pc.project_management_view import ProjectManagementDialog, ProjectStartDialog, ROW_SUBTITLE
 from oi_status_pc.__main__ import Window
 
 
@@ -102,6 +102,24 @@ class ProjectWorkspaceTest(unittest.TestCase):
         self.assertEqual('evidence',file.read_text())
         self.assertFalse(self.lib.db.execute('PRAGMA foreign_key_check').fetchall())
 
+    def test_project_start_one_prompt_at_a_time(self):
+        dlg=ProjectStartDialog()
+        try:
+            self.assertEqual(0,dlg.steps.currentIndex())
+            self.assertFalse(dlg.next_button.isEnabled())
+            dlg.project_input.setText('영상 제작')
+            dlg.advance()
+            self.assertEqual(1,dlg.steps.currentIndex())
+            self.assertFalse(dlg.next_button.isEnabled())
+            dlg.intent_input.setPlainText('배운 내용을 다른 사람에게 설명하고 싶어서')
+            dlg.back_button.click()
+            self.assertEqual('영상 제작',dlg.project_input.text())
+            dlg.advance()
+            self.assertEqual('배운 내용을 다른 사람에게 설명하고 싶어서',dlg.intent_input.toPlainText())
+            dlg.advance()
+            self.assertEqual(dlg.DialogCode.Accepted,dlg.result())
+        finally:dlg.deleteLater(); self.app.processEvents()
+
     def test_progress_screen_tasks_changes_supporter_and_archive(self):
         pid=self.ws.create('Presentation','Make the final slides','assignment')
         path=self.ws.pm.project_folder(pid)/'draft.md'; path.write_text('first'); self.capture()
@@ -121,6 +139,12 @@ class ProjectWorkspaceTest(unittest.TestCase):
             dlg.tabs.setCurrentIndex(3); self.app.processEvents()
             self.assertTrue(dlg.supporter.isVisible())
             self.assertIn('Why did this change?',dlg.question.text())
+            self.assertTrue(dlg.support_evidence.isVisible())
+            dlg.support_evidence.click()
+            self.assertEqual(2,dlg.tabs.currentIndex())
+            self.assertEqual(dlg.support_unit,dlg.selected_unit())
+            self.assertEqual('연결 자료',dlg.change_tabs.tabText(2))
+            dlg.tabs.setCurrentIndex(3)
             dlg.response.setText('partial answer'); dlg.reload_progress()
             self.assertEqual('partial answer',dlg.response.text())
             dlg.response.setText('Because of feedback'); dlg.answer_supporter()
@@ -137,6 +161,8 @@ class ProjectWorkspaceTest(unittest.TestCase):
             dlg.projects.setCurrentRow(0); self.app.processEvents()
             self.assertTrue(dlg.sidebar.isVisible())
             self.assertTrue(dlg.all_task_list.isVisible())
+            project_card=next(dlg.projects.item(i) for i in range(dlg.projects.count()) if dlg.projects.item(i).data(Qt.ItemDataRole.UserRole)==pid)
+            self.assertEqual('남은 할 일 0개',project_card.data(ROW_SUBTITLE))
             self.assertFalse(dlg.all_journal_list.isVisible())
             self.assertEqual(1,dlg.all_task_list.count())
             self.assertIsNone(dlg.all_task_list.item(0).data(Qt.ItemDataRole.UserRole))
