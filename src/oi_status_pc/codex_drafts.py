@@ -10,7 +10,7 @@ from .core import uid, now
 from .ai_input_policy import CapturedInputPolicy
 from .codex_cli import login_required, resolve_codex
 from .prompt_text import load_prompt
-from .work_records import WorkRecords
+from .work_records import WorkRecords, QUESTION_KINDS
 from .resource_wiki import ResourceWiki
 
 FIELDS = ('record_id','title','body','project_id','reason','question','decision','topic','category')
@@ -19,10 +19,83 @@ RESOURCE_FIELDS=('record_id','topic','entry_key','kind','body','basis')
 SCHEMA['properties']['resources']={'type':'array','items':{'type':'object',
     'properties':{k:{'type':'string'} for k in RESOURCE_FIELDS},'required':list(RESOURCE_FIELDS),'additionalProperties':False}}
 SCHEMA['required'].append('resources')
+RECORD_ELEMENTS=('결과','변화','시도','판단','피드백','성과','계획')
+REVIEW_FIELDS=('unit_id','record_id','selected_elements','title','known_summary','target_kind','rationale','benefit','question','resource_topic')
+SCHEMA['properties']['supporter_reviews']={'type':'array','items':{
+    'type':'object','properties':{k:(
+        {'type':'array','items':{'type':'string','enum':list(RECORD_ELEMENTS)}} if k=='selected_elements' else
+        {'type':'string','enum':['',*sorted(QUESTION_KINDS)]} if k=='target_kind' else {'type':'string'})
+        for k in REVIEW_FIELDS},'required':list(REVIEW_FIELDS),'additionalProperties':False}}
+SCHEMA['required'].append('supporter_reviews')
+
+ELEMENT_TARGETS={
+    'intent':{'판단','계획'},'reason':{'변화','시도','판단','계획'},
+    'decision':{'판단','계획','시도'},'feedback':{'피드백'},
+    'result':{'결과','성과','시도'},'learning':{'성과','결과','시도','피드백'},
+    'next_action':{'계획'},'observation':{'변화','시도','성과','결과'}
+}
+
+def validate_reviews(reviews,scopes):
+    if not isinstance(reviews,list):raise ValueError('Supporter review must be a list')
+    expected={x['unit_id']:x for x in scopes}
+    seen=set(); validated=[]
+    for row in reviews:
+        if not isinstance(row,dict) or set(row)!=set(REVIEW_FIELDS):
+            raise ValueError('Invalid Supporter review fields')
+        if any(not isinstance(row[k],str) for k in REVIEW_FIELDS if k!='selected_elements'):
+            raise ValueError('Invalid Supporter review text')
+        unit_id=row['unit_id'];scope=expected.get(unit_id)
+        if not scope or unit_id in seen or row['record_id'] not in scope['record_ids']:
+            raise ValueError('Unknown or duplicate Supporter work unit or evidence')
+        seen.add(unit_id)
+        elements=row['selected_elements']
+        if not isinstance(elements,list) or any(x not in RECORD_ELEMENTS for x in elements) or len(set(elements))!=len(elements):
+            raise ValueError('Invalid selected record elements')
+        kind=row['target_kind'];question=row['question'].strip()
+        if question:
+            if kind not in QUESTION_KINDS or not (set(elements)&ELEMENT_TARGETS[kind]) or not row['benefit'].strip() or len(question)>500:
+                raise ValueError('Question requires a selected element and current benefit')
+        elif kind:
+            raise ValueError('A question target must have a question')
+        if not row['title'].strip() or not row['known_summary'].strip():raise ValueError('Missing work summary')
+        validated.append((scope,dict(row,title=row['title'].strip()[:120],known_summary=row['known_summary'].strip()[:2500],
+            rationale=row['rationale'][:1000],benefit=row['benefit'][:500],question=question,
+            resource_topic=row['resource_topic'].strip()[:100] if kind=='learning' and question else '')))
+    if seen!=set(expected):raise ValueError('Missing Supporter work unit review')
+    return validated
+
+def prepare_supporter_scopes(lib,targets):
+    """One review per captured activity, not per file. No future or unrelated private files."""
+    groups={}
+    for target in targets:
+        # Imported baselines have no work unit; first-created files in active projects do.
+        for u in lib.db.execute("""SELECT u.id,u.project_id,u.title,u.kind,p.name
+            FROM pc_work_unit_record wr JOIN pc_work_unit u ON u.id=wr.unit_id
+            JOIN para_space p ON p.id=u.project_id
+            WHERE wr.record_id=? AND p.state<>'closed'""",(target['id'],)):
+            group=groups.setdefault(u['id'],dict(unit_id=u['id'],project_id=u['project_id'],
+                project_name=u['name'],work_title=u['title'],record_ids=[],known_context=[],open_tasks=[],previous_review='',previous_question=''))
+            group['record_ids'].append(target['id'])
+    allowed={t['id'] for t in targets if t['ai_input_action']=='content_on_demand'}
+    for group in groups.values():
+        if not (allowed & set(group['record_ids'])):continue
+        group['known_context']=[dict(r) for r in lib.db.execute("""SELECT kind,author,substr(body,1,700) AS body
+            FROM pc_work_context WHERE unit_id=? ORDER BY recorded_at DESC LIMIT 10""",(group['unit_id'],))]
+        prior=lib.db.execute('SELECT known_summary FROM pc_work_review WHERE unit_id=?',(group['unit_id'],)).fetchone()
+        if prior:group['previous_review']=prior[0][:1200]
+        prior_q=lib.db.execute('''SELECT q.question FROM pc_work_question w JOIN context_question q ON w.question_id=q.id
+            WHERE w.unit_id=? AND w.status='active' AND q.state='open' ORDER BY w.updated_at DESC LIMIT 1''',(group['unit_id'],)).fetchone()
+        if prior_q:group['previous_question']=prior_q[0][:500]
+        group['open_tasks']=[r[0] for r in lib.db.execute("""SELECT substr(title,1,250) FROM pc_project_task
+            WHERE project_id=? AND state='open' ORDER BY created_at DESC LIMIT 6""",(group['project_id'],))]
+    return list(groups.values())
+
 def save(path, value):
     path.write_text(json.dumps(value,ensure_ascii=False,indent=2),encoding='utf-8')
 
-def apply(lib, proposals, allowed):
+def apply(lib, proposals, allowed, supporter_reviews=None, scopes=None):
+    reviewed=validate_reviews(supporter_reviews,scopes or []) if supporter_reviews is not None else []
+    scoped_ids={rid for scope,_ in reviewed for rid in scope['record_ids']}
     proposals = [dict({'topic':'','category':''}, **p) for p in proposals]
     ids = [r['record_id'] for r in proposals]
     if len(ids)!=len(set(ids)) or set(ids)!=set(allowed):
@@ -75,9 +148,26 @@ def apply(lib, proposals, allowed):
                 lib.db.execute('INSERT INTO para_link(id,record_id,para_space_id,reason,state,created_by) VALUES (?,?,?,?,?,?) ON CONFLICT(record_id,para_space_id) DO NOTHING',(uid(),rid,p['project_id'],p['reason'],state,'ai'))
             work=WorkRecords(lib)
             work.sync_record(rid)
-            if p['question']:
+            if p['question'] and rid not in scoped_ids:
                 work.propose_question(rid,p['question'],p['project_id'] or None)
             lib.db.execute("UPDATE pc_pending SET state=?,error=NULL WHERE record_id=?",('ready',rid))
+        work=WorkRecords(lib)
+        for scope,row in reviewed:
+            unit_id=scope['unit_id']
+            lib.db.execute('''INSERT INTO pc_work_review(unit_id,selected_elements,title,known_summary,target_kind,rationale,updated_at)
+                VALUES (?,?,?,?,?,?,?) ON CONFLICT(unit_id) DO UPDATE SET selected_elements=excluded.selected_elements,
+                title=excluded.title,known_summary=excluded.known_summary,target_kind=excluded.target_kind,
+                rationale=excluded.rationale,updated_at=excluded.updated_at''',
+                (unit_id,json.dumps(row['selected_elements'],ensure_ascii=False),row['title'],row['known_summary'],row['target_kind'],row['rationale'],now()))
+            lib.db.execute("UPDATE pc_work_unit SET title=? WHERE id=? AND kind='capture'",(row['title'],unit_id))
+            if row['question']:
+                work.propose_question(row['record_id'],row['question'],scope['project_id'],scope_key=unit_id,
+                    target_kind=row['target_kind'],benefit=row['benefit'],resource_topic=row['resource_topic'])
+            else:
+                stale=lib.db.execute("SELECT question_id FROM pc_work_question WHERE unit_id=? AND status='active'",(unit_id,)).fetchall()
+                for old in stale:
+                    lib.db.execute("UPDATE pc_work_question SET status='superseded' WHERE question_id=?",(old[0],))
+                    lib.db.execute("UPDATE context_question SET state='skipped' WHERE id=? AND state='open'",(old[0],))
 
 def audit_calls(path, targets, *, completed_calls=None):
     calls=[];usage=[]
@@ -112,7 +202,13 @@ category는 변화 의미 여섯 가지 중 하나 또는 빈 문자열이다.
 decision은 grounded 또는 ask_user다. ask_user도 처리와 기존 공간 연결을 막지 않는다.
 project_id는 입력된 기존 공간 ID만 사용한다. 연결 근거가 전혀 없으면 빈 문자열을 반환한다.
 추정은 reason에 명시하고 title/body에는 확인한 변화만 쓴다.
-question은 사용자가 현재 진행에 도움을 얻을 수 있는 중요한 부족한 맥락 하나 또는 빈 문자열이다. 이미 사용자 답변이나 직접 결정이 확인되면 같은 내용을 다시 묻지 않는다. 사용자의 의도와 AI의 추정·제안을 구분하고, 불확실한 결과·판단을 사용자 결정으로 만들지 않는다.
+records의 question은 supporter_scopes에 속하지 않은 기록의 중요한 확인 질문 또는 빈 문자열이다. supporter_scopes에 포함된 파일은 records의 decision=grounded, question=""로 두고 아래 작업 단위 판단으로 질문을 결정한다.
+[Supporter 작업 단위 심사]
+supporter_reviews에는 입력 supporter_scopes의 각 unit_id마다 정확히 한 항목을 반환한다. 같은 작업의 여러 파일은 하나의 기록 경험이다. record_id는 그 단위 record_ids의 대표 근거 하나다.
+1) 명품 기록의 일곱 요소 결과·변화·시도·판단·피드백·성과·계획 중 이번 활동을 다시 활용하거나 다음 행동을 결정하는 데 실질적으로 가치 있는 요소만 selected_elements로 선정한다. 모든 요소를 강제로 선택하지 않는다.
+2) title에 이번 작업의 구체적인 변화나 결과를 짧게, known_summary에 실제 파일 변화와 기존 근거로 확인할 수 있는 유용한 내용을 충분히 채운다. 무엇을 했는지가 확인되어도 사용자가 무엇을 바꾸려 했는지, 선택 이유나 평가 기준은 파일만으로 확정할 수 없다. 기존 답변·사용자 맥락·AI 작업 기록과 이미 확인된 내용은 반복해서 묻지 말고 작성자를 구별한다.
+3) 선택 요소 중 현재/다음 활동에 도움이 되는 중요한 부족한 사용자 의도·판단·피드백·배움·계획 등이 있다면 target_kind 하나(intent,reason,decision,feedback,result,learning,next_action,observation)를 선택하고 rationale에 왜 필요한지 설명한다. benefit에는 지금 사용자에게 도움이 되는 이유를 구체적으로, question에는 그 공백을 채울 자연스러운 질문 하나를 작성한다. 단순 수정이나 자료 저장, 이미 근거가 충분한 결과에는 질문하지 않는다. 중요한 계획·범위·방법 변경에서 선택 의도가 기록에 없다면 관찰 사실이 명확하다는 이유로 질문을 생략하지 말라. 변화와 결과를 보여준 뒤 무엇을 바꾸려 했는지, 다음에 어떤 판단이 필요한지를 묻는다. 질문에 답이 없더라도 known_summary는 완성한다. 질문이 불필요하면 target_kind,benefit,question,resource_topic을 빈 문자열로 반환하고 rationale에 이유를 적는다.
+4) learning을 질문하는 경우 나중에 재활용할 가치가 있다는 근거가 있는 주제만 resource_topic에 제안한다. 다른 질문에는 resource_topic을 비운다. 자동 추측으로 사용자 의도나 성과를 꾸미지 않는다.
 위의 파일 확인 지시보다 다음 입력 정책이 우선한다.
 원래 상대 경로, 파일명, 폴더 요약을 먼저 보고 판단한다.
 content_on_demand 기록은 근거가 더 필요할 때만 get_file_change를 조회한다.
@@ -161,6 +257,7 @@ def generate(lib, ids, policy=None, report_path=None):
     targets, folder_summaries = prepare_targets(lib, ids, policy)
     if not targets:
         return '처리할 기록이 없습니다. 열린 질문에는 먼저 답해주세요.'
+    scopes=prepare_supporter_scopes(lib,targets)
     projects = [dict(r) for r in lib.db.execute('SELECT id,name,kind,grouping_criterion FROM para_space')]
     topics = [dict(r) for r in lib.db.execute('''
         SELECT project_id,name FROM pc_project_topic
@@ -173,7 +270,7 @@ def generate(lib, ids, policy=None, report_path=None):
     ''')]
     prompt = INSTRUCTIONS + json.dumps(dict(records=targets, projects=projects,
                                             folder_summaries=folder_summaries,
-                                            existing_topics=topics), ensure_ascii=False)
+                                            existing_topics=topics,supporter_scopes=scopes), ensure_ascii=False)
     cli = resolve_codex()
     if not cli:
         raise RuntimeError('Codex CLI 실행 파일을 찾지 못했습니다.')
@@ -204,12 +301,16 @@ def generate(lib, ids, policy=None, report_path=None):
         answer=json.loads((base/'answer.json').read_text(encoding='utf-8'))
         proposals=answer['records']
         resource_proposals=answer.get('resources',[])
+        reviews=answer['supporter_reviews']
+        validate_reviews(reviews,scopes)
+        metrics['supporter_review_units']=len(reviews)
+        metrics['supporter_question_proposals']=sum(bool(r['question'].strip()) for r in reviews)
         if report_path is not None:
             with report_path.open('x', encoding='utf-8') as stream:
-                json.dump({'metrics': metrics, 'records': proposals, 'resources': resource_proposals}, stream, ensure_ascii=False, indent=2)
+                json.dump({'metrics': metrics, 'records': proposals, 'resources': resource_proposals, 'supporter_reviews': reviews}, stream, ensure_ascii=False, indent=2)
         else:
             try:
-                apply(lib, proposals, [t['id'] for t in targets])
+                apply(lib, proposals, [t['id'] for t in targets], reviews, scopes)
                 metrics['resource_wiki']=ResourceWiki(lib).apply_proposals(resource_proposals,targets,completed_calls)
             finally:
                 try:

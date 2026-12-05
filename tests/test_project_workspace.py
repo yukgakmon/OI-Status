@@ -174,6 +174,29 @@ class ProjectWorkspaceTest(unittest.TestCase):
             self.assertEqual('active',self.ws.structure.lifecycle(pid)['status'])
         finally:dlg.close(); dlg.deleteLater(); self.app.processEvents()
 
+    def test_supporter_answer_optional_todo_and_learning(self):
+        pid=self.ws.create('SQL 연습','학습','study')
+        folder=self.ws.pm.project_folder(pid);f=folder/'work.md';f.write_text('first',encoding='utf-8');self.capture()
+        rid=self.lib.db.execute('SELECT record_id FROM pc_snapshot WHERE path=?',(str(f),)).fetchone()[0]
+        with self.lib.db:self.ws.work.propose_question(rid,'다음에 무엇을 확인할까요?',pid,target_kind='next_action',benefit='다음 실습 계획')
+        dlg=ProjectManagementDialog(self.lib,selected_project=pid)
+        try:
+            dlg.show(); dlg.tabs.setCurrentIndex(3); self.app.processEvents()
+            self.assertTrue(dlg.support_followup.isVisible())
+            dlg.response.setText('LEFT JOIN 다시 실습');dlg.support_followup.setChecked(True);dlg.answer_supporter()
+            self.assertEqual('LEFT JOIN 다시 실습',self.ws.pm.tasks(pid)[0]['title'])
+            self.assertFalse(dlg.active_question)
+            f.write_text('second',encoding='utf-8');self.capture()
+            rid=self.lib.db.execute('SELECT record_id FROM pc_snapshot WHERE path=?',(str(f),)).fetchone()[0]
+            with self.lib.db:self.ws.work.propose_question(rid,'어떤 점을 배웠나요?',pid,target_kind='learning',benefit='다음 학습 활용',resource_topic='SQL')
+            dlg.reload_progress(); self.app.processEvents(); self.assertTrue(dlg.support_followup.isVisible())
+            dlg.response.setText('NULL은 AVG 집계에서 제외된다');dlg.support_followup.setChecked(True);dlg.answer_supporter()
+            topic=self.ws.wiki.find('SQL')[0]['id']
+            entry=self.ws.wiki.entries(topic)[0]
+            self.assertEqual('NULL은 AVG 집계에서 제외된다',entry['body'])
+            self.assertEqual('user',entry['author'])
+        finally:dlg.close();dlg.deleteLater();self.app.processEvents()
+
     def test_main_first_screen_and_navigation(self):
         project=self.ws.create('Archive example','Retain the work','free')
         self.ws.finish(project,'completed')

@@ -385,7 +385,9 @@ class ProjectManagementDialog(QDialog):
         self.support_evidence=QPushButton('관련 작업 보기 ›'); self.support_evidence.setObjectName('quiet'); self.support_evidence.clicked.connect(self.open_support_evidence); evidence.addWidget(self.support_evidence)
         support.addLayout(evidence)
         self.question=QLabel(); self.question.setWordWrap(True); self.question.setStyleSheet('font-size:18px;font-weight:600;'); support.addWidget(self.question)
+        self.question_benefit=QLabel(); self.question_benefit.setWordWrap(True); self.question_benefit.setObjectName('muted'); support.addWidget(self.question_benefit)
         self.response=QLineEdit(); self.response.setMinimumHeight(42); self.response.setPlaceholderText('이번 작업에서 생각한 점이나 결정이 있다면'); self.response.returnPressed.connect(self.answer_supporter); support.addWidget(self.response)
+        self.support_followup=QCheckBox(); self.support_followup.hide(); support.addWidget(self.support_followup)
         row=QHBoxLayout()
         button=QPushButton('건너뛰기'); button.setObjectName('quiet'); button.clicked.connect(self.skip_supporter); row.addWidget(button)
         row.addStretch(1)
@@ -922,9 +924,9 @@ class ProjectManagementDialog(QDialog):
         self.latest_change.setText('최근 변화 · '+change['title'] if change else '')
         self.latest_change.setVisible(bool(change))
         c=self.service.db.execute('''SELECT c.* FROM pc_work_context c JOIN pc_work_unit u ON u.id=c.unit_id
-            WHERE u.project_id=? AND c.kind IN ('feedback','result','decision','next_action') ORDER BY c.recorded_at DESC LIMIT 1''',(self.project_id,)).fetchone()
+            WHERE u.project_id=? AND c.kind IN ('feedback','result','decision','next_action','reason','learning','intent') AND NOT (u.kind='planning' AND c.kind='intent') ORDER BY c.recorded_at DESC LIMIT 1''',(self.project_id,)).fetchone()
         author={'user':'내 기록','ai_agent':'AI 작성','ai_suggestion':'AI 제안'}
-        context_label={'feedback':'피드백','result':'결과','decision':'결정','next_action':'다음 행동'}
+        context_label={'feedback':'피드백','result':'결과','decision':'결정','next_action':'다음 행동','reason':'이유','learning':'배운 점','intent':'의도'}
         self.recent_feedback.setText(f"{context_label[c['kind']]} · {author[c['author']]} · {c['body'][:260]}" if c else '')
         self.recent_feedback.setVisible(bool(c))
         self.progress_hint.setText('기존 프로젝트의 목표를 한 번 확인하면 이후 반복해서 묻지 않습니다.' if self.is_project and not profile and not self.archived else '')
@@ -941,31 +943,46 @@ class ProjectManagementDialog(QDialog):
         self.reload_supporter(change,c)
 
     def reload_supporter(self, change, context):
-        lines=[]
-        if change: lines.append('최근 작업 · '+change['title'])
-        if context: lines.append('최근에 남긴 맥락 · '+context['body'][:260])
-        task=next((t for t in self.service.tasks(self.project_id) if t['state']=='open'),None)
-        if task: lines.append('아직 할 일 · '+task['title'])
-        result=self.workspace.measurements(self.project_id)
-        if result:
-            m=result[0]
-            lines.append(f"최근 결과 · {m['label']}: {m['value']} {m['unit']}".rstrip())
-        self.support_overview.setText('\n'.join(lines) if lines else '아직 확인할 작업 기록이 없습니다. 진행하면서 필요한 정보를 모아갈게요.')
         questions=self.workspace.work.questions(self.project_id) if not self.archived else []
         question=questions[0] if questions else None
-        new_id=question['id'] if question else None
-        if self.active_question!=new_id:self.response.clear()
-        self.active_question=new_id
-        self.question.setText(question['question'] if question else '')
         origin=None
         if question and question['unit_id']:
-            origin=self.service.db.execute('SELECT title FROM pc_work_unit WHERE id=?',(question['unit_id'],)).fetchone()
+            origin=self.service.db.execute('SELECT id,title FROM pc_work_unit WHERE id=?',(question['unit_id'],)).fetchone()
+        lines=[]
+        relevant=origin if origin else change
+        if relevant:
+            lines.append(('이번 작업 · ' if origin else '최근 작업 · ')+relevant['title'])
+            summary=self.service.db.execute('SELECT known_summary FROM pc_work_review WHERE unit_id=?',(relevant['id'],)).fetchone()
+            if summary:lines.append('AI 작업 정리 · '+summary['known_summary'][:500])
+        if origin:
+            # Do not display a newer, unrelated activity when answering an older question.
+            known=self.service.db.execute("""SELECT body FROM pc_work_context WHERE unit_id=? AND author='user'
+                ORDER BY recorded_at DESC LIMIT 1""",(origin['id'],)).fetchone()
+            if known:lines.append('사용자가 보완한 맥락 · '+known['body'][:260])
+        else:
+            if context: lines.append('최근에 남긴 맥락 · '+context['body'][:260])
+            task=next((t for t in self.service.tasks(self.project_id) if t['state']=='open'),None)
+            if task: lines.append('아직 할 일 · '+task['title'])
+            result=self.workspace.measurements(self.project_id)
+            if result:
+                m=result[0]; lines.append(f"최근 결과 · {m['label']}: {m['value']} {m['unit']}".rstrip())
+        self.support_overview.setText('\n'.join(lines) if lines else '아직 확인할 작업 기록이 없습니다. 진행하면서 필요한 정보를 모아갈게요.')
+        new_id=question['id'] if question else None
+        if self.active_question!=new_id:
+            self.response.clear(); self.support_followup.setChecked(False)
+        self.active_question=new_id
+        self.question.setText(question['question'] if question else '')
+        benefit=question['benefit'] if question else ''
+        self.question_benefit.setText(benefit); self.question_benefit.setVisible(bool(benefit))
+        kind=question['target_kind'] if question else ''
+        topic=question['resource_topic'] if question else ''
+        followup='다음 할 일로 추가하기' if kind=='next_action' else ('배운 점을 '+topic+' Resource에 남기기' if kind=='learning' and topic else '')
+        self.support_followup.setText(followup); self.support_followup.setVisible(bool(followup))
         self.question_context.setText('관련 작업 · '+origin['title'] if origin else '')
         self.question_context.setVisible(bool(origin))
         self.support_unit=question['unit_id'] if question and origin else None
         self.support_evidence.setVisible(bool(self.support_unit))
-        self.supporter.setVisible(bool(question))
-        self.support_empty.setVisible(not question)
+        self.supporter.setVisible(bool(question)); self.support_empty.setVisible(not question)
 
     def open_support_evidence(self):
         if not getattr(self,'support_unit',None):return
@@ -1021,15 +1038,23 @@ class ProjectManagementDialog(QDialog):
             return
         current=self.units.currentItem()
         lines=[current.text(),current.data(ROW_SUBTITLE),'']
+        contexts=self.workspace.work.contexts(unit)
+        labels={'user':'나','ai_agent':'AI 작성','ai_suggestion':'AI 제안'}
+        context_labels={'feedback':'피드백','result':'결과','decision':'결정','reason':'이유','intent':'의도','next_action':'다음 행동','learning':'배운 점','observation':'관찰·메모','task_state':'할 일 상태'}
+        human=[c for c in contexts if c['author']=='user']
+        if human:
+            lines.append('사용자가 보완한 맥락')
+            lines.extend(f"[{context_labels.get(c['kind'],c['kind'])}] {c['body']}" for c in human)
+            lines.append('')
+        review=self.service.db.execute('SELECT known_summary FROM pc_work_review WHERE unit_id=?',(unit,)).fetchone()
+        if review:lines.extend(['사용자 보완 전 AI 요약' if human else 'AI가 정리한 작업 내용',review['known_summary'],''])
         evidence=self.workspace.work.evidence(unit)
         if evidence:
             lines.append('실제 파일 변화'); lines.extend('  • '+r['title'] for r in evidence); lines.append('')
-        labels={'user':'나','ai_agent':'AI 작성','ai_suggestion':'AI 제안'}
-        context_labels={'feedback':'피드백','result':'결과','decision':'결정','reason':'이유','next_action':'다음 행동','learning':'배운 점','observation':'관찰·메모'}
-        contexts=self.workspace.work.contexts(unit)
-        if contexts:lines.append('당시의 맥락')
-        for context in contexts:
-            lines.append(f"[{labels.get(context['author'],context['author'])} · {context_labels.get(context['kind'],context['kind'])}] {context['body']}")
+        other=[c for c in contexts if c['author']!='user']
+        if other:
+            lines.append('AI 작성·제안 맥락')
+            for c in other:lines.append(f"[{labels.get(c['author'],c['author'])} · {context_labels.get(c['kind'],c['kind'])}] {c['body']}")
         for task in self.workspace.work.tasks_for_unit(unit): lines.append('연결된 할 일: '+task['title'])
         artifacts=self.workspace.context_artifacts(unit)
         for artifact in artifacts:
@@ -1068,8 +1093,24 @@ class ProjectManagementDialog(QDialog):
 
     def answer_supporter(self):
         if not self.active_question:return
-        if self.workspace.work.answer(self.active_question,self.response.text()):
-            self.reload_progress(); self.reload_units()
+        q=next((x for x in self.workspace.work.questions(self.project_id) if x['id']==self.active_question),None)
+        if not q:return
+        body=self.response.text().strip(); followup=self.support_followup.isVisible() and self.support_followup.isChecked()
+        if self.workspace.work.answer(q['id'],body):
+            try:
+                if followup and q['unit_id'] and q['target_kind']=='next_action':
+                    task=self.service.add_task(self.project_id,body)
+                    self.workspace.work.attach_task(q['unit_id'],task)
+                elif followup and q['unit_id'] and q['target_kind']=='learning' and q['resource_topic']:
+                    ctx=self.service.db.execute('''SELECT c.id FROM pc_work_context c JOIN context_answer a ON a.id=c.source_id
+                        WHERE a.question_id=? AND c.unit_id=? AND c.author='user' AND c.kind='learning' ''',(q['id'],q['unit_id'])).fetchone()
+                    if ctx:
+                        topic=self.workspace.wiki.topic(q['resource_topic'])
+                        self.workspace.wiki.from_context(topic,ctx[0],body[:80])
+                        self.workspace.wiki.render(topic)
+            except (OSError,ValueError) as exc:
+                QMessageBox.warning(self,'추가 연결','답변은 저장했습니다. 추가 연결만 실패했습니다: '+str(exc))
+            self.reload_tasks(); self.reload_progress(); self.reload_units()
 
     def skip_supporter(self):
         if self.active_question:

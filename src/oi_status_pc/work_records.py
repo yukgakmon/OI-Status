@@ -6,6 +6,7 @@ from pathlib import Path
 from .core import now, uid
 
 CONTEXT_KINDS = {'intent','decision','reason','feedback','result','learning','next_action','observation','task_state'}
+QUESTION_KINDS = CONTEXT_KINDS - {'task_state'}
 AGENT_LOG_DIR = '.oi-worklog'
 GUIDELINE = '''## OI Status project work records
 When completing a meaningful task, write one UTF-8 JSON file in `.oi-worklog/` with a unique filename. Do not rewrite previous logs. Use these string fields: `summary`, `intent`, `decision`, `reason`, `result`, `learning`, `next_action`. Omit unknown values; do not invent user intentions or test outcomes. `related_paths` is an optional list of relative paths genuinely changed in this task. A user's own choices must be distinguished from your suggestions. Do not include credentials, secrets, full chat transcripts, or private unrelated data. Use the normal project files for work; this record is not a substitute for changes or tests. Record meaningful work only, not every edit. OI Status will preserve the original logs and label them as AI-authored. Follow this guidance together with the project's existing rules.
@@ -66,12 +67,12 @@ class WorkRecords:
             self.db.execute('INSERT INTO pc_work_unit_record VALUES (?,?,?,?)',(unit,pid,record_id,now()))
             units.append(unit)
             # A classification/confirmation can happen after a question was already answered.
-            for q in self.db.execute('''SELECT w.question_id,w.status,a.id AS answer_id,a.body
+            for q in self.db.execute('''SELECT w.question_id,w.status,w.target_kind,a.id AS answer_id,a.body
                 FROM pc_work_question w JOIN context_question q ON q.id=w.question_id
                 LEFT JOIN context_answer a ON a.question_id=q.id
                 WHERE w.project_id=? AND q.record_id=? AND w.unit_id IS NULL''',(pid,record_id)).fetchall():
                 self.db.execute('UPDATE pc_work_question SET unit_id=?,scope_key=? WHERE question_id=?',(unit,unit,q['question_id']))
-                if q['answer_id']: self._context(unit,'observation',q['body'],'user',q['answer_id'])
+                if q['answer_id']: self._context(unit,q['target_kind'],q['body'],'user',q['answer_id'])
             if agent:
                 try:
                     source=self.lib.source(record_id)
@@ -159,13 +160,15 @@ class WorkRecords:
             OR EXISTS(SELECT 1 FROM pc_work_unit_record wr JOIN para_link l ON l.record_id=wr.record_id AND l.para_space_id=wr.project_id
                       WHERE wr.unit_id=u.id AND l.state='confirmed')) ORDER BY u.observed_at DESC,u.id''',(project_id,)).fetchall()
 
-    def propose_question(self, record_id, question, project_id=None, scope_key=None, limit=3):
+    def propose_question(self, record_id, question, project_id=None, scope_key=None, limit=3, *, target_kind='observation', benefit='', resource_topic=''):
         """Inside caller transaction. Maintain a small active set, not an obligation queue."""
         if not question.strip(): return None
         if not 1<=limit<=3: raise ValueError('질문은 최대 3개만 표시합니다.')
+        if target_kind not in QUESTION_KINDS: raise ValueError('질문의 기록 요소가 올바르지 않습니다.')
+        if target_kind!='learning':resource_topic=''
         unit=self.db.execute('SELECT unit_id FROM pc_work_unit_record WHERE project_id=? AND record_id=?',(project_id,record_id)).fetchone()
         unit_id=unit[0] if unit else None
-        if unit_id and self.db.execute("SELECT 1 FROM pc_work_context WHERE unit_id=? AND author='user' AND kind='reason'",(unit_id,)).fetchone():
+        if unit_id and self.db.execute("SELECT 1 FROM pc_work_context WHERE unit_id=? AND author='user' AND (kind=? OR (?='observation' AND kind='reason'))",(unit_id,target_kind,target_kind)).fetchone():
             return None
         scope_key=scope_key or (unit_id or 'record:'+record_id)
         same=self.db.execute('''SELECT w.*,q.question,q.state FROM pc_work_question w JOIN context_question q ON q.id=w.question_id
@@ -174,11 +177,11 @@ class WorkRecords:
             if same['status'] in ('answered','dismissed','superseded'): return None
             if same['status']=='active' and same['state']=='open':
                 self.db.execute('UPDATE context_question SET question=? WHERE id=?',(question.strip(),same['question_id']))
-                self.db.execute('UPDATE pc_work_question SET updated_at=? WHERE question_id=?',(now(),same['question_id']))
+                self.db.execute('UPDATE pc_work_question SET updated_at=?,target_kind=?,benefit=?,resource_topic=? WHERE question_id=?',(now(),target_kind,benefit.strip(),resource_topic.strip(),same['question_id']))
                 return same['question_id']
         qid=uid(); stamp=now()
         self.db.execute('INSERT INTO context_question(id,record_id,question,created_at) VALUES (?,?,?,?)',(qid,record_id,question.strip(),stamp))
-        self.db.execute('INSERT INTO pc_work_question VALUES (?,?,?,?,?,?)',(qid,unit_id,project_id,scope_key,'active',stamp))
+        self.db.execute('INSERT INTO pc_work_question(question_id,unit_id,project_id,scope_key,status,updated_at,target_kind,benefit,resource_topic) VALUES (?,?,?,?,?,?,?,?,?)',(qid,unit_id,project_id,scope_key,'active',stamp,target_kind,benefit.strip(),resource_topic.strip()))
         older=self.db.execute('''SELECT question_id FROM pc_work_question WHERE project_id IS ? AND status='active'
                       ORDER BY updated_at DESC,rowid DESC LIMIT -1 OFFSET ?''',(project_id,limit)).fetchall()
         for old in older:
@@ -187,8 +190,11 @@ class WorkRecords:
         return qid
 
     def questions(self, project_id):
-        return self.db.execute('''SELECT q.*,w.unit_id FROM pc_work_question w JOIN context_question q ON q.id=w.question_id
-            WHERE w.project_id IS ? AND w.status='active' AND q.state='open' AND (w.project_id IS NULL OR EXISTS(
+        return self.db.execute('''SELECT q.*,w.unit_id,w.target_kind,w.benefit,w.resource_topic FROM pc_work_question w JOIN context_question q ON q.id=w.question_id
+            WHERE w.project_id IS ? AND w.status='active' AND q.state='open'
+              AND NOT EXISTS(SELECT 1 FROM pc_work_context c WHERE c.unit_id=w.unit_id AND c.author='user'
+                  AND (c.kind=w.target_kind OR (w.target_kind='observation' AND c.kind='reason')))
+              AND (w.project_id IS NULL OR EXISTS(
                 SELECT 1 FROM para_link l WHERE l.record_id=q.record_id AND l.para_space_id=w.project_id AND l.state IN ('confirmed','proposed')))
             ORDER BY w.updated_at DESC LIMIT 3''',(project_id,)).fetchall()
 
@@ -202,7 +208,7 @@ class WorkRecords:
             w=self.db.execute('SELECT * FROM pc_work_question WHERE question_id=?',(question_id,)).fetchone()
             if w:
                 self.db.execute("UPDATE pc_work_question SET status='answered',updated_at=? WHERE question_id=?",(now(),question_id))
-                if w['unit_id']: self._context(w['unit_id'],'observation',body,'user',aid)
+                if w['unit_id']: self._context(w['unit_id'],w['target_kind'],body,'user',aid)
             else:
                 for unit in self.db.execute('SELECT unit_id FROM pc_work_unit_record WHERE record_id=?',(q['record_id'],)):
                     self._context(unit[0],'observation',body,'user',aid)

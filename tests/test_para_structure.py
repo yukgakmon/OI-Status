@@ -140,7 +140,7 @@ class ParaStructureTest(unittest.TestCase):
         db.commit(); db.close()
         legacy=Library(home)
         try:
-            self.assertEqual(legacy.db.execute('PRAGMA user_version').fetchone()[0],14)
+            self.assertEqual(legacy.db.execute('PRAGMA user_version').fetchone()[0],15)
             self.assertEqual(legacy.db.execute("SELECT body FROM record WHERE id='record'").fetchone()[0],'text')
             self.assertEqual(legacy.db.execute("SELECT record_id,para_space_id FROM para_link WHERE id='link'").fetchone()[:],('record','proj'))
             for key in ('proj','closed'):

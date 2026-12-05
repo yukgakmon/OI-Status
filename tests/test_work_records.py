@@ -5,7 +5,7 @@ from pathlib import Path
 from oi_status_pc.core import Library
 from oi_status_pc.project_management import ProjectManagement
 from oi_status_pc.work_records import WorkRecords, install_guidelines
-from oi_status_pc.codex_drafts import apply
+from oi_status_pc.codex_drafts import apply, prepare_supporter_scopes, validate_reviews
 
 
 class WorkRecordsTests(unittest.TestCase):
@@ -110,5 +110,45 @@ class WorkRecordsTests(unittest.TestCase):
         apply(self.lib,proposals,ids); apply(self.lib,proposals,ids)
         self.assertEqual(len(self.work.questions(self.project)),1)
         self.assertEqual(len(self.work.list_units(self.project)),1)
+
+    def test_supporter_review_group_selection_and_typed_answer(self):
+        a=self.folder/'outline.md'; b=self.folder/'slides.md'
+        a.write_text('old',encoding='utf-8'); b.write_text('old',encoding='utf-8'); self.capture()
+        a.write_text('new',encoding='utf-8'); b.write_text('new',encoding='utf-8'); self.capture()
+        ids=[self.record_id(a),self.record_id(b)]
+        scopes=prepare_supporter_scopes(self.lib,[{'id':rid,'baseline':False,'ai_input_action':'content_on_demand'} for rid in ids])
+        self.assertEqual(1,len(scopes)); self.assertEqual(set(ids),set(scopes[0]['record_ids']))
+        review=dict(unit_id=scopes[0]['unit_id'],record_id=ids[0],selected_elements=['변화','판단'],
+                    title='발표 순서 변경',known_summary='두 파일의 설명 순서 변경',target_kind='intent',
+                    rationale='사용자가 바꾸려는 목표는 미확인',benefit='다음 발표의 수정 방향을 정할 수 있음',
+                    question='어떤 이해를 돕기 위해 바꿨나요?',resource_topic='')
+        proposals=[dict(record_id=rid,title='설명 수정',body='확인된 변화',project_id=self.project,reason='작업 공간',
+                        question='',decision='grounded') for rid in ids]
+        apply(self.lib,proposals,ids,[review],scopes)
+        self.assertEqual('발표 순서 변경',self.lib.db.execute('SELECT title FROM pc_work_unit WHERE id=?',(review['unit_id'],)).fetchone()[0])
+        self.assertEqual('두 파일의 설명 순서 변경',self.lib.db.execute('SELECT known_summary FROM pc_work_review WHERE unit_id=?',(review['unit_id'],)).fetchone()[0])
+        self.assertEqual(2,len(self.work.evidence(review['unit_id'])))
+        self.assertEqual(1,len(self.work.questions(self.project)))
+        q=self.work.questions(self.project)[0]; self.assertEqual('intent',q['target_kind']); self.assertEqual(review['benefit'],q['benefit'])
+        self.assertTrue(self.work.answer(q['id'],'핵심을 먼저 이해하게 하기 위해'))
+        ctx=self.work.contexts(review['unit_id']); self.assertEqual('intent',ctx[0]['kind']); self.assertEqual('user',ctx[0]['author'])
+        self.assertEqual('두 파일의 설명 순서 변경',self.lib.db.execute('SELECT known_summary FROM pc_work_review WHERE unit_id=?',(review['unit_id'],)).fetchone()[0])
+        with self.lib.db:self.assertIsNone(self.work.propose_question(ids[1],'같은 의도?',self.project,target_kind='intent'))
+        self.assertFalse(self.lib.db.execute('PRAGMA foreign_key_check').fetchall())
+
+    def test_supporter_review_optional_and_invalid_scope_guard(self):
+        a=self.folder/'note.md'; a.write_text('saved',encoding='utf-8'); self.capture()
+        rid=self.record_id(a); scopes=prepare_supporter_scopes(self.lib,[{'id':rid,'baseline':True,'ai_input_action':'content_on_demand'}])
+        self.assertEqual(1,len(scopes)) # real newly created project files are not initial collection
+        review=dict(unit_id=scopes[0]['unit_id'],record_id=rid,selected_elements=['결과'],title='자료 저장',
+                    known_summary='자료를 저장함',target_kind='',rationale='의미 있는 공백 없음',benefit='',question='',resource_topic='')
+        proposals=[dict(record_id=rid,title='자료 저장',body='자료를 저장함',project_id=self.project,reason='작업 공간',
+                        question='',decision='grounded')]
+        self.assertRaises(ValueError,validate_reviews,[dict(review,record_id='not-offered')],scopes)
+        self.assertRaises(ValueError,validate_reviews,[dict(review,question='왜?',target_kind='reason',benefit='정리')],scopes)
+        apply(self.lib,proposals,[rid],[review],scopes)
+        self.assertFalse(self.work.questions(self.project))
+        self.assertEqual('ready',self.lib.db.execute('SELECT state FROM pc_pending WHERE record_id=?',(rid,)).fetchone()[0])
+        self.assertEqual('자료를 저장함',self.lib.db.execute('SELECT known_summary FROM pc_work_review').fetchone()[0])
 
 if __name__=='__main__': unittest.main()
