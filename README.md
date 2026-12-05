@@ -129,6 +129,26 @@ $env:QT_QPA_PLATFORM = 'offscreen'
 
 ## 개발 과정 (Git history)
 
+### 주요 개발 단계 한눈에 보기
+
+전체 커밋을 읽지 않아도 개발 과정과 기술적 개선을 확인할 수 있도록 대표 커밋을 정리했습니다. 각 단계는 실제 개발 과정에서 일부 병행되었습니다.
+
+| 단계 | 주요 개발 내용 및 해결한 문제 | 대표 커밋 |
+|---|---|---|
+| 1. 기록 기반 구축 | Git으로 파일의 원본과 변화 보존, 중단된 첫 수집 재개 | [로컬 Library 구축](https://github.com/yukgakmon/OI-Status/commit/ef7bfc1b551fc95a9d3ccaad582f33471a1daee2) · [수집 재개](https://github.com/yukgakmon/OI-Status/commit/03450a9387f66d28a23a2eda40d0812ac6773990) |
+| 2. PARA 자동 정리 | AI가 자료의 소속을 판단하고 사용자가 배치를 검토하도록 연결 | [첫 수집과 PARA 연결](https://github.com/yukgakmon/OI-Status/commit/1ba49a0c3a3d83ef79720170410437405d84de6f) |
+| 3. 대량 자료 처리 최적화 | 모든 파일의 본문을 읽는 대신 필요한 증거를 선별해 AI 입력량을 절감 | [증거 조회량 제어](https://github.com/yukgakmon/OI-Status/commit/50b7dd6c6) |
+| 4. 자료 찾기와 그래프 | 관련 자료를 대화로 검색하고 대규모 Library의 그래프·트리를 탐색 | [대화형 자료 찾기](https://github.com/yukgakmon/OI-Status/commit/8269db515) · [그래프 배치 개선](https://github.com/yukgakmon/OI-Status/commit/cbb027b5a4804a59752bd1370323c4b1a982747f) |
+| 5. 프로젝트 작업 공간과 Supporter | 작업을 이어가는 공간을 구성하고, 자동 기록에서 부족한 판단 이유만 질문해 보완 | [작업 공간 개선](https://github.com/yukgakmon/OI-Status/commit/86e2f94c90ced3a624c671658c144f1739ee9151) · [질문 선별과 기록 보완](https://github.com/yukgakmon/OI-Status/commit/90f463157806f3ccd25310509db45ebbcacff37f) |
+| 6. 경험의 재활용 | Resource를 출처가 있는 개인 위키로 연결하고, 기존 경험과 자료를 다음 프로젝트에 활용하는 기반 마련 | [Resource 위키](https://github.com/yukgakmon/OI-Status/commit/b9b5c2afbcbd997f2f8e20ee0abaaea8ed1d7d2e) · [프로젝트 흐름 검증](https://github.com/yukgakmon/OI-Status/commit/3f8e48e09085be1d5a2eb67b897b0940fda816ba) |
+| 7. 파일과 공유 이력 | 버전마다 파일이나 공유 폴더를 복제하는 대신 하나의 작업물에서 비교·복원·분기를 지원 | [공유 폴더 이력](https://github.com/yukgakmon/OI-Status/commit/4eb646af0) · [파일별 분기 및 안전한 전환](https://github.com/yukgakmon/OI-Status/commit/03004c18f1a4b0bb57025cd7dacefa3b8b32e29b) |
+
+### 대표 기술 개선: 첫 정리의 AI 사용량
+
+약 25,000개 파일을 수집한 실제 개발 환경에서 초기 방식의 소규모 측정값을 전체 자료에 단순 환산하니, 당시 사용 계정의 5시간 AI 사용량 한도를 약 **2,300%** 사용할 것으로 추정되었습니다. 이를 해결하기 위해 폴더·프로젝트 단위 분류와 필요한 증거만 조회하는 방식을 적용했습니다. 최종 개선 후 같은 규모의 정리를 실행했을 때 사용자가 관찰한 한도 소모량은 약 **50%**였습니다.
+
+초기 값은 일부 실행을 바탕으로 한 추정치이고 최종 값은 당시 계정 화면에서 관찰한 근삿값입니다. 동일 조건의 통제된 벤치마크나 모든 사용 환경에 대한 보장 수치는 아닙니다. 핵심은 대량 첫 정리에서 AI가 읽어야 하는 자료를 줄이는 방향으로 구조를 개선했다는 점입니다.
+
 - [실제 개발 이력 211개 커밋 보기](https://github.com/yukgakmon/OI-Status/commits/codex/development-history/)
 - [공개 제출본의 전체 Git 로그](https://github.com/yukgakmon/OI-Status/commits/main/)
 
